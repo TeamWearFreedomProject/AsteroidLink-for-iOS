@@ -5,6 +5,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 ## Version 0.3 — NetBridge foundation (experimental)
 
 - New iOS app icon generated automatically during Xcode build.
+- Request iOS ANCS notification-sharing authorization on new Bluetooth connections (opt-out available), report authorization status, and log permission changes. This does not guarantee watch-side delivery.
 - Experimental NetBridge section in the app, disabled by default.
 - Dedicated BLE GATT framing and a Wi-Fi-only Network.framework TCP relay for external TCP ports 80/443.
 - Watch-side reference BlueZ GATT + local SOCKS5 daemon in `Watch/asteroidlinkd.py` and read-only prerequisite checker.
@@ -71,7 +72,7 @@ open AsteroidLink.xcodeproj
 
 ### Permissions and limitations
 
-The iOS app requests Bluetooth permission (`NSBluetoothAlwaysUsageDescription`). v0.2 opts into CoreBluetooth's experimental bluetooth-central background mode and state restoration. iOS controls background behavior and uptime cannot be guaranteed. iOS notifications are handled by AsteroidOS's separate ANCS implementation where supported, not read by this app.
+The iOS app requests Bluetooth permission (`NSBluetoothAlwaysUsageDescription`). v0.2 opts into CoreBluetooth's experimental bluetooth-central background mode and state restoration. iOS controls background behavior and uptime cannot be guaranteed. iOS notifications are handled by AsteroidOS's separate ANCS implementation where supported, not read by this app. On v0.3, the notification-sharing panel reports iOS ANCS authorization. If the permission prompt does not appear, disconnect/reconnect, then check the watch entry in iOS Bluetooth settings. Changing the app toggle does not revoke a previously granted iOS permission.
 
 ## Roadmap
 

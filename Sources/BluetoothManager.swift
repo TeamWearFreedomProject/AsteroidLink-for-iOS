@@ -36,6 +36,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var connectedSince: Date?
     @Published private(set) var isSyncingTime = false
     @Published private(set) var events: [ConnectionEvent] = []
+    @Published private(set) var requestNotificationSharing = true
+    @Published private(set) var notificationSharingAuthorized: Bool?
     @Published private(set) var netBridgeAvailable = false
     @Published private(set) var netBridgeEnabled = false
     @Published private(set) var netBridgeStatus = "W100のNetBridgeサービス待ち"
@@ -155,6 +157,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         static let watchName = "asteroidlink.savedWatchName"
         static let reconnect = "asteroidlink.autoReconnect"
         static let time = "asteroidlink.autoTimeSync"
+        static let notificationSharing = "asteroidlink.requestNotificationSharing"
     }
 
     private var savedWatchID: UUID? {
@@ -186,6 +189,20 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         autoTimeSyncEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Defaults.time)
         log(enabled ? "接続時の自動時刻同期をON" : "接続時の自動時刻同期をOFF")
+    }
+
+    /// This only controls the ANCS request on future connections, not the iOS permission itself.
+    func setRequestNotificationSharing(_ enabled: Bool) {
+        requestNotificationSharing = enabled
+        UserDefaults.standard.set(enabled, forKey: Defaults.notificationSharing)
+        log(enabled ? "次回接続時にANCS通知共有を要求" : "次回接続時のANCS要求を停止")
+    }
+
+    func centralManager(_ central: CBCentralManager,
+                        didUpdateANCSAuthorizationFor peripheral: CBPeripheral) {
+        guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        notificationSharingAuthorized = peripheral.ancsAuthorized
+        log(peripheral.ancsAuthorized ? "ANCS通知共有が許可されました" : "ANCS通知共有が許可されていません")
     }
 
     func reconnectSavedWatch() {
@@ -239,7 +256,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         } else {
             isConnecting = true
             log("\(reason): \(connectedName ?? "watch")")
-            central.connect(peripheral, options: nil)
+            central.connect(peripheral, options: requestNotificationSharing ? [CBConnectPeripheralOptionRequiresANCS: true] : nil)
         }
     }
 
@@ -255,6 +272,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         isSyncingTime = false
         connectedSince = nil
         isConnected = false
+        notificationSharingAuthorized = nil
         isConnecting = false
         unexpectedDisconnects += 1
         lastDisconnectReason = reason
@@ -311,13 +329,14 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         let defaults = UserDefaults.standard
         autoReconnectEnabled = (defaults.object(forKey: Defaults.reconnect) as? Bool) ?? true
         autoTimeSyncEnabled = (defaults.object(forKey: Defaults.time) as? Bool) ?? true
+        requestNotificationSharing = (defaults.object(forKey: Defaults.notificationSharing) as? Bool) ?? true
         savedWatchName = defaults.string(forKey: Defaults.watchName)
         central = CBCentralManager(
             delegate: self,
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.2 起動")
+        log("AsteroidLink v0.3 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -431,6 +450,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         reconnectTask = nil
         isConnecting = false
         isConnected = true
+        notificationSharingAuthorized = peripheral.ancsAuthorized
         successfulConnections += 1
         connectedSince = Date()
         // Don't reset the backoff on an unstable connection that lasts only a few seconds.
@@ -452,6 +472,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Defaults.watchID)
         UserDefaults.standard.set(connectedName, forKey: Defaults.watchName)
         log("接続成功: \(connectedName ?? "watch")")
+        log(peripheral.ancsAuthorized ? "ANCS通知共有: 許可済み" : "ANCS通知共有: 未許可または確認待ち")
         peripheral.delegate = self
         peripheral.discoverServices([batteryServiceUUID, timeServiceUUID, netBridgeServiceUUID])
     }
@@ -482,6 +503,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         connectedSince = nil
         isSyncingTime = false
         isConnected = false
+        notificationSharingAuthorized = nil
         isConnecting = false
         stopNetBridge("接続を終了しました")
         netBridgeAvailable = false

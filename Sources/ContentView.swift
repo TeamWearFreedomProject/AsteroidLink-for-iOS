@@ -112,6 +112,7 @@ struct ContentView: View {
                     .cardStyle()
 
                     settingsPanel
+                    notificationPanel
                     netBridgePanel
                     connectionStatsPanel
                     diagnosticsPanel
@@ -160,6 +161,30 @@ struct ContentView: View {
                 set: { bluetooth.setAutoTimeSync($0) }
             ))
             Text("手動切断した場合、アプリの次回起動まで自動再接続を停止します。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .cardStyle()
+    }
+
+    private var notificationPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("通知共有 (ANCS)", systemImage: "bell.badge").font(.headline)
+            Toggle("接続時に通知共有を要求", isOn: Binding(
+                get: { bluetooth.requestNotificationSharing },
+                set: { bluetooth.setRequestNotificationSharing($0) }
+            ))
+            if let authorized = bluetooth.notificationSharingAuthorized, bluetooth.isConnected {
+                Label(authorized ? "iOSで通知共有が許可済み" : "通知共有が未許可・確認待ち",
+                      systemImage: authorized ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .foregroundStyle(authorized ? Color.green : Color.orange)
+                    .font(.subheadline)
+            } else {
+                Text("時計の接続後に許可状態を確認します。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            Text("変更後は時計を切断して再接続してください。iPhoneの設定 → Bluetooth → 時計の詳細でも通知共有を確認できます。")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("許可済みでも時計側のANCS受信処理が必要です。このアプリは通知の本文を読み取りません。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .cardStyle()
