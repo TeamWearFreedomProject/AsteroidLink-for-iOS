@@ -199,7 +199,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         case .poweredOn:
             bluetoothState = "Bluetooth ON"
             log("Bluetooth接続準備完了")
-            if autoReconnectEnabled && savedWatchID != nil {
+            if autoReconnectEnabled && !userDisconnected && savedWatchID != nil {
                 reconnectSavedWatch()
             } else {
                 startScan()
