@@ -1,0 +1,30 @@
+name: AsteroidLink
+options:
+  bundleIdPrefix: org.teamwearfreedom
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  AsteroidLink:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: AsteroidLink
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
+        NSBluetoothAlwaysUsageDescription: "AsteroidOSの時計を検索・接続し、バッテリー残量と時刻を同期するためにBluetoothを使用します。"
+        UIBackgroundModes:
+          - bluetooth-central
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.teamwearfreedom.asteroidlink
+        CODE_SIGNING_ALLOWED: NO
