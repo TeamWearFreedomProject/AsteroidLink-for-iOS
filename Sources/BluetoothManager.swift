@@ -8,8 +8,14 @@ struct DiscoveredWatch: Identifiable, Equatable {
     var rssi: Int
 }
 
+struct ConnectionEvent: Identifiable {
+    let id = UUID()
+    let timestamp = Date()
+    let message: String
+}
+
 /// CoreBluetooth central for AsteroidOS's documented BLE GATT profiles.
-/// In this first version, it runs only while the app is open.
+/// Background handling is experimental and constrained by iOS.
 final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published private(set) var watches: [DiscoveredWatch] = []
     @Published private(set) var bluetoothState = "Bluetoothを初期化中…"
@@ -19,12 +25,154 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var connectedName: String?
     @Published private(set) var batteryLevel: Int?
     @Published private(set) var canSyncTime = false
+    @Published private(set) var savedWatchName: String?
+    @Published private(set) var connectionState = "未接続"
+    @Published private(set) var autoReconnectEnabled = true
+    @Published private(set) var autoTimeSyncEnabled = true
+    @Published private(set) var reconnectAttempts = 0
+    @Published private(set) var events: [ConnectionEvent] = []
 
     private var central: CBCentralManager!
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var connectedPeripheral: CBPeripheral?
     private var batteryCharacteristic: CBCharacteristic?
     private var timeCharacteristic: CBCharacteristic?
+    private var reconnectTask: DispatchWorkItem?
+    private var userDisconnected = false
+    private var isConnecting = false
+    private var didSyncThisConnection = false
+
+    private enum Defaults {
+        static let watchID = "asteroidlink.savedWatchID"
+        static let watchName = "asteroidlink.savedWatchName"
+        static let reconnect = "asteroidlink.autoReconnect"
+        static let time = "asteroidlink.autoTimeSync"
+    }
+
+    private var savedWatchID: UUID? {
+        guard let raw = UserDefaults.standard.string(forKey: Defaults.watchID) else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    private func log(_ text: String) {
+        status = text
+        events.insert(ConnectionEvent(message: text), at: 0)
+        if events.count > 40 { events.removeLast(events.count - 40) }
+    }
+
+    func setAutoReconnect(_ enabled: Bool) {
+        autoReconnectEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Defaults.reconnect)
+        if enabled {
+            userDisconnected = false
+            log("自動再接続をONにしました")
+            if !isConnected && !isConnecting { reconnectSavedWatch() }
+        } else {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            log("自動再接続をOFFにしました")
+        }
+    }
+
+    func setAutoTimeSync(_ enabled: Bool) {
+        autoTimeSyncEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Defaults.time)
+        log(enabled ? "接続時の自動時刻同期をON" : "接続時の自動時刻同期をOFF")
+    }
+
+    func reconnectSavedWatch() {
+        guard central.state == .poweredOn else {
+            log("BluetoothをONにしてな")
+            return
+        }
+        guard !isConnected && !isConnecting else { return }
+        guard let id = savedWatchID else {
+            startScan()
+            return
+        }
+        if let peripheral = central.retrievePeripherals(withIdentifiers: [id]).first {
+            connectPeripheral(peripheral, reason: "保存済みの時計に再接続")
+        } else {
+            log("保存済みの時計がキャッシュにないためスキャン")
+            startScan()
+        }
+    }
+
+    private func connectPeripheral(_ peripheral: CBPeripheral, reason: String) {
+        guard central.state == .poweredOn else { return }
+        if let old = connectedPeripheral, old.identifier != peripheral.identifier,
+           old.state != .disconnected {
+            central.cancelPeripheralConnection(old)
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        stopScan()
+        connectedPeripheral = peripheral
+        connectedName = watches.first(where: { $0.id == peripheral.identifier })?.name
+            ?? peripheral.name ?? savedWatchName
+        batteryLevel = nil
+        batteryCharacteristic = nil
+        timeCharacteristic = nil
+        canSyncTime = false
+        peripheral.delegate = self
+        userDisconnected = false
+        connectionState = "接続中"
+        if peripheral.state == .connected {
+            finishConnection(peripheral)
+        } else if peripheral.state == .connecting {
+            isConnecting = true
+            log("接続待ち: \(connectedName ?? "watch")")
+        } else {
+            isConnecting = true
+            log("\(reason): \(connectedName ?? "watch")")
+            central.connect(peripheral, options: nil)
+        }
+    }
+
+    private func retryConnection(reason: String) {
+        isConnected = false
+        isConnecting = false
+        batteryLevel = nil
+        batteryCharacteristic = nil
+        timeCharacteristic = nil
+        canSyncTime = false
+        connectionState = "再接続待ち"
+        guard autoReconnectEnabled && !userDisconnected,
+              let peripheral = connectedPeripheral else {
+            log(reason)
+            return
+        }
+        reconnectAttempts += 1
+        let delays: [Double] = [2, 4, 8, 15, 30]
+        let delay = delays[min(reconnectAttempts - 1, delays.count - 1)]
+        log("\(reason) → \(Int(delay))秒後に再接続")
+        reconnectTask?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.autoReconnectEnabled, !self.userDisconnected,
+                  self.central.state == .poweredOn else { return }
+            self.connectPeripheral(peripheral, reason: "自動再接続 \(self.reconnectAttempts)回目")
+        }
+        reconnectTask = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard autoReconnectEnabled, let id = savedWatchID,
+              let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+              let peripheral = peripherals.first(where: { $0.identifier == id }) else { return }
+        connectedPeripheral = peripheral
+        peripheral.delegate = self
+        connectedName = peripheral.name ?? savedWatchName
+        log("Bluetooth接続状態を復元")
+        if peripheral.state == .connected {
+            finishConnection(peripheral)
+        } else if peripheral.state == .disconnected {
+            connectPeripheral(peripheral, reason: "復元後に再接続")
+        } else {
+            isConnecting = true
+            connectionState = "接続復元中"
+        }
+    }
 
     private let asteroidAdvertisementUUID = CBUUID(string: "00000000-0000-0000-0000-00A57E401D05")
     private let batteryServiceUUID = CBUUID(string: "180F")
@@ -34,18 +182,33 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
+        let defaults = UserDefaults.standard
+        autoReconnectEnabled = (defaults.object(forKey: Defaults.reconnect) as? Bool) ?? true
+        autoTimeSyncEnabled = (defaults.object(forKey: Defaults.time) as? Bool) ?? true
+        savedWatchName = defaults.string(forKey: Defaults.watchName)
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
+        )
+        log("AsteroidLink v0.2 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
             bluetoothState = "Bluetooth ON"
-            startScan()
+            log("Bluetooth接続準備完了")
+            if autoReconnectEnabled && savedWatchID != nil {
+                reconnectSavedWatch()
+            } else {
+                startScan()
+            }
         case .poweredOff:
             bluetoothState = "BluetoothがOFF"
-            isScanning = false
-            status = "iPhoneのBluetoothをONにしてな"
+            stopScan()
+            resetConnection()
+            log("iPhoneのBluetoothをONにしてな")
         case .unauthorized:
             bluetoothState = "Bluetoothの使用が許可されていません"
             isScanning = false
@@ -102,6 +265,11 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             watches.append(watch)
         }
         watches.sort { $0.rssi > $1.rssi }
+        // Reconnect only to the exact previously approved peripheral UUID.
+        if autoReconnectEnabled && !userDisconnected && !isConnected && !isConnecting,
+           peripheral.identifier == savedWatchID {
+            connectPeripheral(peripheral, reason: "保存済みの時計を発見")
+        }
     }
 
     func connect(to id: UUID) {
@@ -109,31 +277,43 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             status = "もう一度スキャンしてな"
             return
         }
-        stopScan()
-        batteryLevel = nil
-        batteryCharacteristic = nil
-        timeCharacteristic = nil
-        canSyncTime = false
-        if let previous = connectedPeripheral, previous.state != .disconnected {
-            central.cancelPeripheralConnection(previous)
-        }
-        connectedPeripheral = peripheral
-        connectedName = peripheral.name ?? watches.first(where: { $0.id == id })?.name
-        peripheral.delegate = self
-        status = "接続中…"
-        central.connect(peripheral, options: nil)
+        reconnectAttempts = 0
+        userDisconnected = false
+        connectPeripheral(peripheral, reason: "手動接続")
     }
 
     func disconnect() {
-        if let peripheral = connectedPeripheral {
+        userDisconnected = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        let peripheral = connectedPeripheral
+        resetConnection()
+        connectionState = "手動切断"
+        log("切断しました（この起動中は自動再接続を停止）")
+        if let peripheral {
             central.cancelPeripheralConnection(peripheral)
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        finishConnection(peripheral)
+    }
+
+    private func finishConnection(_ peripheral: CBPeripheral) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isConnecting = false
         isConnected = true
-        status = "GATTサービスを検索中…"
+        reconnectAttempts = 0
+        didSyncThisConnection = false
+        userDisconnected = false
+        connectionState = "接続済み"
+        connectedName = connectedName ?? peripheral.name ?? savedWatchName ?? "AsteroidOS"
+        savedWatchName = connectedName
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Defaults.watchID)
+        UserDefaults.standard.set(connectedName, forKey: Defaults.watchName)
+        log("接続成功: \(connectedName ?? "watch")")
         peripheral.delegate = self
         peripheral.discoverServices([batteryServiceUUID, timeServiceUUID])
     }
@@ -141,19 +321,18 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
-        resetConnection()
-        status = "接続失敗: \(error?.localizedDescription ?? "不明なエラー")"
+        retryConnection(reason: "接続失敗: \(error?.localizedDescription ?? "不明なエラー")")
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
-        resetConnection()
-        status = error == nil ? "切断しました" : "切断: \(error!.localizedDescription)"
+        retryConnection(reason: error == nil ? "接続が切れました" : "切断: \(error!.localizedDescription)")
     }
 
     private func resetConnection() {
         isConnected = false
+        isConnecting = false
         connectedName = nil
         connectedPeripheral = nil
         batteryCharacteristic = nil
@@ -203,6 +382,11 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                 timeCharacteristic = characteristic
                 canSyncTime = characteristic.properties.contains(.write) ||
                               characteristic.properties.contains(.writeWithoutResponse)
+                if autoTimeSyncEnabled && canSyncTime && !didSyncThisConnection {
+                    didSyncThisConnection = true
+                    log("自動時刻同期を開始")
+                    syncTime()
+                }
             }
         }
         status = "接続済み！"
@@ -226,7 +410,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         guard characteristic.uuid == batteryLevelUUID,
               let value = characteristic.value?.first, value <= 100 else { return }
         batteryLevel = Int(value)
-        status = "バッテリー残量の取得に成功！"
+        log("バッテリー残量を取得: \(value)%")
     }
 
     func syncTime() {
@@ -250,13 +434,13 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         let writeType: CBCharacteristicWriteType =
             characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
         peripheral.writeValue(payload, for: characteristic, type: writeType)
-        status = writeType == .withResponse ? "時刻同期の応答を待っています…" : "時刻同期データを送信しました"
+        log(writeType == .withResponse ? "時刻同期の応答待ち" : "時刻同期データ送信済み（確認応答なし）")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier,
               characteristic.uuid == timeSetUUID else { return }
-        status = error == nil ? "時刻同期が完了！" : "時刻同期失敗: \(error!.localizedDescription)"
+        log(error == nil ? "時刻同期データ書き込み成功" : "時刻同期失敗: \(error!.localizedDescription)")
     }
 }

@@ -2,6 +2,19 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.2 (experimental)
+
+- Remembers the last successfully connected watch (CoreBluetooth UUID + name).
+- Uses `retrievePeripherals(withIdentifiers:)` and retries dropped connections with backoff (2/4/8/15/30 s).
+- Reconnects after launch; manual disconnection pauses automatic reconnect for the current session.
+- Automatically syncs time once per successful connection (toggle available).
+- Diagnostic event log with share/export button.
+- Experimental iOS CoreBluetooth background mode and state restoration (not guaranteed to keep the connection alive).
+
+**Real device test of v0.1:** W100 (dory) connected, Battery Service 180F/2A19 returned 100%, and setting the time via GATT was successful. **v0.2 still needs device testing.**
+
+NetBridge/internet forwarding and remote shell are **not implemented** in v0.2.
+
 ## Version 0.1 (experimental)
 
 - Scan for nearby named BLE peripherals, including AsteroidOS watches like LG G Watch (dory).
@@ -9,7 +22,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 - Read and subscribe to the standard Battery Service (`180F` / `2A19`).
 - Send local time to AsteroidOS's Time Service (`00005071-…` / `00005001-…`).
 
-This is **not** an official AsteroidOS app. It is untested on a real iPhone until a workflow build and device test succeeds. Notifications, weather, music control, screenshot fetching, pairing assistance and reliable background sync are not implemented yet.
+This is **not** an official AsteroidOS app. v0.1 has been tested on a real iPhone with dory. Notifications, weather, music control, screenshot fetching, pairing assistance and reliable background sync are not implemented yet.
 
 ## Build without a Mac
 
@@ -35,7 +48,7 @@ open AsteroidLink.xcodeproj
 
 ### Permissions and limitations
 
-The iOS app requests Bluetooth permission (`NSBluetoothAlwaysUsageDescription`). This prototype uses foreground CoreBluetooth only; no background processing entitlement is enabled. iOS notifications are handled by AsteroidOS's separate ANCS implementation where supported, not read by this app.
+The iOS app requests Bluetooth permission (`NSBluetoothAlwaysUsageDescription`). v0.2 opts into CoreBluetooth's experimental bluetooth-central background mode and state restoration. iOS controls background behavior and uptime cannot be guaranteed. iOS notifications are handled by AsteroidOS's separate ANCS implementation where supported, not read by this app.
 
 ## Roadmap
 

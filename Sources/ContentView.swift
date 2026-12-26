@@ -8,6 +8,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     header
+                    savedWatchPanel
 
                     VStack(alignment: .leading, spacing: 12) {
                         Label("Bluetooth", systemImage: "antenna.radiowaves.left.and.right")
@@ -105,7 +106,9 @@ struct ContentView: View {
                     }
                     .cardStyle()
 
-                    Text("Prototype 0.1 • BLE battery / time sync only. 通知同期やバックグラウンド接続はまだ未実装。")
+                    settingsPanel
+                    diagnosticsPanel
+                    Text("Prototype 0.2 • 自動再接続 / 時刻同期。NetBridgeはまだ未実装。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -115,10 +118,76 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
+    private var savedWatchPanel: some View {
+        if let name = bluetooth.savedWatchName {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("前回の時計", systemImage: "bookmark.fill").font(.headline)
+                Text(name).font(.title3.bold())
+                Text("状態: \(bluetooth.connectionState)")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if !bluetooth.isConnected {
+                    Button("前回の時計に再接続", systemImage: "arrow.triangle.2.circlepath") {
+                        bluetooth.reconnectSavedWatch()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if bluetooth.reconnectAttempts > 0 {
+                    Text("再接続試行: \(bluetooth.reconnectAttempts)回")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .cardStyle()
+        }
+    }
+
+    private var settingsPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("接続設定", systemImage: "gearshape.2").font(.headline)
+            Toggle("前回の時計に自動再接続", isOn: Binding(
+                get: { bluetooth.autoReconnectEnabled },
+                set: { bluetooth.setAutoReconnect($0) }
+            ))
+            Toggle("接続時に時刻を自動同期", isOn: Binding(
+                get: { bluetooth.autoTimeSyncEnabled },
+                set: { bluetooth.setAutoTimeSync($0) }
+            ))
+            Text("手動切断した場合、アプリの次回起動まで自動再接続を停止します。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .cardStyle()
+    }
+
+    private var diagnosticsPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("診断ログ", systemImage: "list.bullet.rectangle").font(.headline)
+            Text(bluetooth.status).font(.subheadline)
+            ForEach(bluetooth.events.prefix(8)) { entry in
+                HStack(alignment: .top, spacing: 10) {
+                    Text(entry.timestamp, format: .dateTime.hour().minute().second())
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(entry.message).font(.caption)
+                    Spacer(minLength: 0)
+                }
+            }
+            ShareLink(item: bluetooth.events.map { event in
+                "\(event.timestamp.formatted(date: .abbreviated, time: .standard)) \(event.message)"
+            }.joined(separator: "\n")) {
+                Label("ログを共有", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.bordered)
+        }
+        .cardStyle()
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("AsteroidOS × iOS")
-                .font(.largeTitle.bold())
+            HStack(alignment: .firstTextBaseline) {
+                Text("AsteroidOS × iOS")
+                    .font(.largeTitle.bold())
+                Spacer()
+                Text("v0.2").font(.caption.bold()).foregroundStyle(.secondary)
+            }
             Text("Watch your watch. Connect your way.")
                 .foregroundStyle(.secondary)
         }
