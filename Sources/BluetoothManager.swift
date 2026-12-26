@@ -30,6 +30,11 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var autoReconnectEnabled = true
     @Published private(set) var autoTimeSyncEnabled = true
     @Published private(set) var reconnectAttempts = 0
+    @Published private(set) var successfulConnections = 0
+    @Published private(set) var unexpectedDisconnects = 0
+    @Published private(set) var lastDisconnectReason: String?
+    @Published private(set) var connectedSince: Date?
+    @Published private(set) var isSyncingTime = false
     @Published private(set) var events: [ConnectionEvent] = []
 
     private var central: CBCentralManager!
@@ -38,6 +43,10 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private var batteryCharacteristic: CBCharacteristic?
     private var timeCharacteristic: CBCharacteristic?
     private var reconnectTask: DispatchWorkItem?
+    private var stableConnectionTask: DispatchWorkItem?
+    private var timeWriteTimeoutTask: DispatchWorkItem?
+    private var lastTimeSyncAt: Date?
+    private var timeSyncOrigin = "手動"
     private var userDisconnected = false
     private var isConnecting = false
     private var didSyncThisConnection = false
@@ -106,6 +115,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         reconnectTask?.cancel()
         reconnectTask = nil
+        stableConnectionTask?.cancel()
+        stableConnectionTask = nil
         stopScan()
         connectedPeripheral = peripheral
         connectedName = watches.first(where: { $0.id == peripheral.identifier })?.name
@@ -130,8 +141,16 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     }
 
     private func retryConnection(reason: String) {
+        stableConnectionTask?.cancel()
+        stableConnectionTask = nil
+        timeWriteTimeoutTask?.cancel()
+        timeWriteTimeoutTask = nil
+        isSyncingTime = false
+        connectedSince = nil
         isConnected = false
         isConnecting = false
+        unexpectedDisconnects += 1
+        lastDisconnectReason = reason
         batteryLevel = nil
         batteryCharacteristic = nil
         timeCharacteristic = nil
@@ -305,7 +324,19 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         reconnectTask = nil
         isConnecting = false
         isConnected = true
-        reconnectAttempts = 0
+        successfulConnections += 1
+        connectedSince = Date()
+        // Don't reset the backoff on an unstable connection that lasts only a few seconds.
+        stableConnectionTask?.cancel()
+        let id = peripheral.identifier
+        let stableTask = DispatchWorkItem { [weak self] in
+            guard let self, self.isConnected, self.connectedPeripheral?.identifier == id else { return }
+            self.reconnectAttempts = 0
+            self.log("安定接続30秒経過。再接続カウンターをリセット")
+        }
+        stableConnectionTask = stableTask
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: stableTask)
+        lastTimeSyncAt = nil
         didSyncThisConnection = false
         userDisconnected = false
         connectionState = "接続済み"
@@ -321,16 +352,28 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
-        retryConnection(reason: "接続失敗: \(error?.localizedDescription ?? "不明なエラー")")
+        retryConnection(reason: "接続失敗: \(describe(error))")
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
-        retryConnection(reason: error == nil ? "接続が切れました" : "切断: \(error!.localizedDescription)")
+        retryConnection(reason: error == nil ? "接続が切れました（理由なし）" : "切断: \(describe(error))")
+    }
+
+    private func describe(_ error: Error?) -> String {
+        guard let error else { return "理由不明" }
+        let value = error as NSError
+        return "\(value.domain) (code \(value.code)): \(value.localizedDescription)"
     }
 
     private func resetConnection() {
+        stableConnectionTask?.cancel()
+        stableConnectionTask = nil
+        timeWriteTimeoutTask?.cancel()
+        timeWriteTimeoutTask = nil
+        connectedSince = nil
+        isSyncingTime = false
         isConnected = false
         isConnecting = false
         connectedName = nil
@@ -385,11 +428,13 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                 if autoTimeSyncEnabled && canSyncTime && !didSyncThisConnection {
                     didSyncThisConnection = true
                     log("自動時刻同期を開始")
-                    syncTime()
+                    syncTime(manual: false)
                 }
             }
         }
-        status = "接続済み！"
+        if !isSyncingTime && !didSyncThisConnection {
+            status = "GATT準備完了"
+        }
     }
 
     func readBattery() {
@@ -409,14 +454,26 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         guard characteristic.uuid == batteryLevelUUID,
               let value = characteristic.value?.first, value <= 100 else { return }
+        let previous = batteryLevel
         batteryLevel = Int(value)
-        log("バッテリー残量を取得: \(value)%")
+        if previous != Int(value) {
+            log("バッテリー残量を取得: \(value)%")
+        }
     }
 
-    func syncTime() {
+    /// Write AsteroidOS time once. In-flight and rapid duplicate requests are suppressed.
+    func syncTime(manual: Bool = true) {
         guard let peripheral = connectedPeripheral,
               let characteristic = timeCharacteristic, canSyncTime else {
-            status = "時計のTime Serviceが利用できへん"
+            log("時計のTime Serviceが利用できへん")
+            return
+        }
+        if isSyncingTime {
+            log("時刻同期は処理中。重複送信を抑制")
+            return
+        }
+        if let lastTimeSyncAt, Date().timeIntervalSince(lastTimeSyncAt) < 5 {
+            log("前回の同期から5秒以内のため重複送信を抑制")
             return
         }
         var calendar = Calendar(identifier: .gregorian)
@@ -425,22 +482,42 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         guard let year = parts.year, (1900...2155).contains(year),
               let month = parts.month, let day = parts.day,
               let hour = parts.hour, let minute = parts.minute, let second = parts.second else {
-            status = "時刻データを生成できませんでした"
+            log("時刻データを生成できませんでした")
             return
         }
-        // AsteroidOS protocol: year - 1900, zero-based month, day, hour, minute, second.
         let payload = Data([UInt8(year - 1900), UInt8(month - 1), UInt8(day),
                             UInt8(hour), UInt8(minute), UInt8(second)])
         let writeType: CBCharacteristicWriteType =
             characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+
+        timeSyncOrigin = manual ? "手動" : "自動"
+        isSyncingTime = writeType == .withResponse
+        lastTimeSyncAt = Date()
         peripheral.writeValue(payload, for: characteristic, type: writeType)
-        log(writeType == .withResponse ? "時刻同期の応答待ち" : "時刻同期データ送信済み（確認応答なし）")
+        if writeType == .withResponse {
+            log("\(timeSyncOrigin)時刻同期を送信、確認応答待ち")
+            timeWriteTimeoutTask?.cancel()
+            let id = peripheral.identifier
+            let task = DispatchWorkItem { [weak self] in
+                guard let self, self.isSyncingTime,
+                      self.connectedPeripheral?.identifier == id else { return }
+                self.isSyncingTime = false
+                self.log("時刻同期の確認応答がタイムアウト（送信結果は不明）")
+            }
+            timeWriteTimeoutTask = task
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: task)
+        } else {
+            log("\(timeSyncOrigin)時刻同期データ送信済み（応答なし）")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier,
               characteristic.uuid == timeSetUUID else { return }
-        log(error == nil ? "時刻同期データ書き込み成功" : "時刻同期失敗: \(error!.localizedDescription)")
+        timeWriteTimeoutTask?.cancel()
+        timeWriteTimeoutTask = nil
+        isSyncingTime = false
+        log(error == nil ? "\(timeSyncOrigin)時刻同期の書き込み成功" : "\(timeSyncOrigin)時刻同期失敗: \(describe(error))")
     }
 }

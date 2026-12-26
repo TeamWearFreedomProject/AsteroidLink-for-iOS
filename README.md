@@ -2,6 +2,19 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.2.1 — stability & diagnostics (experimental)
+
+- Prevent double time-sync writes while one is pending and throttle additional syncs for 5 seconds.
+- A 10-second time-write acknowledgment timeout avoids a stuck spinner.
+- Record CoreBluetooth error domain/code, disconnects and successful connections.
+- Keep increasing reconnect backoff across brief unstable connections; reset after 30 seconds of continuous connection.
+- Suppress repeated identical battery-level log entries.
+- Smaller main header and cleaner watch panel when connected.
+
+**Verified on W100 with v0.2:** battery read, time sync and automatic reconnection succeeded. **v0.2.1 still needs real-device testing.**
+
+The **next planned milestone** is NetBridge. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
+
 ## Version 0.2 (experimental)
 
 - Remembers the last successfully connected watch (CoreBluetooth UUID + name).
@@ -11,7 +24,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 - Diagnostic event log with share/export button.
 - Experimental iOS CoreBluetooth background mode and state restoration (not guaranteed to keep the connection alive).
 
-**Real device test of v0.1:** W100 (dory) connected, Battery Service 180F/2A19 returned 100%, and setting the time via GATT was successful. **v0.2 still needs device testing.**
+**Real device test of v0.1:** W100 (dory) connected, Battery Service 180F/2A19 returned 100%, and setting the time via GATT was successful. **v0.2 has since been tested on dory, including automatic reconnection.**
 
 NetBridge/internet forwarding and remote shell are **not implemented** in v0.2.
 

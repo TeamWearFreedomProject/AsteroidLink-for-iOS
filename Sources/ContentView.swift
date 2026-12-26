@@ -44,15 +44,20 @@ struct ContentView: View {
                                     .font(.system(size: 34))
                                     .foregroundStyle(.cyan)
                             }
+                            if let connectedSince = bluetooth.connectedSince {
+                                Text("接続開始: \(connectedSince.formatted(date: .omitted, time: .standard))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Button("バッテリーを再取得", systemImage: "arrow.clockwise") {
                                 bluetooth.readBattery()
                             }
                             .buttonStyle(.bordered)
-                            Button("時計の時刻をiPhoneに合わせる", systemImage: "clock.arrow.circlepath") {
+                            Button(bluetooth.isSyncingTime ? "時刻同期中…" : "時計の時刻をiPhoneに合わせる", systemImage: "clock.arrow.circlepath") {
                                 bluetooth.syncTime()
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!bluetooth.canSyncTime)
+                            .disabled(!bluetooth.canSyncTime || bluetooth.isSyncingTime)
                             Button("切断する", role: .destructive) {
                                 bluetooth.disconnect()
                             }
@@ -107,8 +112,9 @@ struct ContentView: View {
                     .cardStyle()
 
                     settingsPanel
+                    connectionStatsPanel
                     diagnosticsPanel
-                    Text("Prototype 0.2 • 自動再接続 / 時刻同期。NetBridgeはまだ未実装。")
+                    Text("Prototype 0.2.1 • 接続診断・重複同期防止。NetBridge未実装。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -120,7 +126,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var savedWatchPanel: some View {
-        if let name = bluetooth.savedWatchName {
+        if !bluetooth.isConnected, let name = bluetooth.savedWatchName {
             VStack(alignment: .leading, spacing: 10) {
                 Label("前回の時計", systemImage: "bookmark.fill").font(.headline)
                 Text(name).font(.title3.bold())
@@ -158,6 +164,31 @@ struct ContentView: View {
         .cardStyle()
     }
 
+    private var connectionStatsPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("接続統計", systemImage: "chart.bar.xaxis").font(.headline)
+            HStack(spacing: 12) {
+                statBox("接続成功", count: bluetooth.successfulConnections)
+                statBox("予期しない切断", count: bluetooth.unexpectedDisconnects)
+            }
+            if let reason = bluetooth.lastDisconnectReason {
+                Text("直近の切断: \(reason)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .cardStyle()
+    }
+
+    private func statBox(_ title: String, count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text("\(count)").font(.title2.bold()).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var diagnosticsPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("診断ログ", systemImage: "list.bullet.rectangle").font(.headline)
@@ -183,12 +214,15 @@ struct ContentView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("AsteroidOS × iOS")
-                    .font(.largeTitle.bold())
+                Label("AsteroidOS × iOS", systemImage: "watch.analog")
+                    .font(.title2.bold())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Spacer()
-                Text("v0.2").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("v0.2.1").font(.caption.bold()).foregroundStyle(.secondary)
             }
             Text("Watch your watch. Connect your way.")
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
