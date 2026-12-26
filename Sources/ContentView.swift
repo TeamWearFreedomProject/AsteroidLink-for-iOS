@@ -112,9 +112,10 @@ struct ContentView: View {
                     .cardStyle()
 
                     settingsPanel
+                    netBridgePanel
                     connectionStatsPanel
                     diagnosticsPanel
-                    Text("Prototype 0.2.1 • 接続診断・重複同期防止。NetBridge未実装。")
+                    Text("Prototype 0.3 • NetBridge TCP試作。時計側デーモンの導入が必要。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -160,6 +161,46 @@ struct ContentView: View {
             ))
             Text("手動切断した場合、アプリの次回起動まで自動再接続を停止します。")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        .cardStyle()
+    }
+
+    private var netBridgePanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("NetBridge · Experimental", systemImage: "network").font(.headline)
+            Text("iPhoneのWi-FiをW100へ中継する試作機能。時計側に専用GATTデーモンを導入するまで利用できません。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Image(systemName: bluetooth.netBridgeAvailable ? "checkmark.circle.fill" : "circle.dotted")
+                    .foregroundStyle(bluetooth.netBridgeAvailable ? .green : .secondary)
+                Text(bluetooth.netBridgeAvailable ? "W100 NetBridge GATT検出済み" : "W100 NetBridge GATT未検出")
+                    .font(.subheadline.bold())
+            }
+            Text(bluetooth.netBridgeStatus).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("アップロード").font(.caption).foregroundStyle(.secondary)
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(bluetooth.bridgeUploadedBytes),
+                                                  countStyle: .binary))
+                        .font(.headline.monospacedDigit())
+                }
+                Spacer()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ダウンロード").font(.caption).foregroundStyle(.secondary)
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(bluetooth.bridgeDownloadedBytes),
+                                                  countStyle: .binary))
+                        .font(.headline.monospacedDigit())
+                }
+            }
+            Button(bluetooth.netBridgeEnabled ? "NetBridgeを停止" : "NetBridgeを開始") {
+                bluetooth.setNetBridgeEnabled(!bluetooth.netBridgeEnabled)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!bluetooth.netBridgeEnabled && (!bluetooth.isConnected || !bluetooth.netBridgeAvailable))
+            Text("Wi-Fi限定 / TCP 80・443 / アプリ起動中のみ推奨。Linux全体の接続はまだ未実装。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .cardStyle()
     }
@@ -219,7 +260,7 @@ struct ContentView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer()
-                Text("v0.2.1").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("v0.3").font(.caption.bold()).foregroundStyle(.secondary)
             }
             Text("Watch your watch. Connect your way.")
                 .font(.subheadline)

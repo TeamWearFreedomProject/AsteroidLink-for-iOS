@@ -2,6 +2,16 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.3 — NetBridge foundation (experimental)
+
+- New iOS app icon generated automatically during Xcode build.
+- Experimental NetBridge section in the app, disabled by default.
+- Dedicated BLE GATT framing and a Wi-Fi-only Network.framework TCP relay for external TCP ports 80/443.
+- Watch-side reference BlueZ GATT + local SOCKS5 daemon in `Watch/asteroidlinkd.py` and read-only prerequisite checker.
+- See [docs/NETBRIDGE.md](docs/NETBRIDGE.md) for requirements, testing and security limitations.
+
+**Important:** This is NOT full Linux-wide internet yet. The W100 daemon has not been installed or tested on real dory, and the watch may lack Python D-Bus dependencies. It is designed for an initial foreground TCP proxy test. System-wide TUN/tun2socks, DNS, UDP and reliable background relay are deferred until prerequisites are verified.
+
 ## Version 0.2.1 — stability & diagnostics (experimental)
 
 - Prevent double time-sync writes while one is pending and throttle additional syncs for 5 seconds.
@@ -13,7 +23,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 
 **Verified on W100 with v0.2:** battery read, time sync and automatic reconnection succeeded. **v0.2.1 still needs real-device testing.**
 
-The **next planned milestone** is NetBridge. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
+The **current development milestone** is experimental NetBridge v0.3. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
 
 ## Version 0.2 (experimental)
 
