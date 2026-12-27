@@ -9,14 +9,42 @@ host=speed.cloudflare.com
 ip=$(busybox nslookup "$host" 198.18.0.2 | awk '$1=="Address" && $3 ~ /^198[.]19[.]0[.][0-9]+$/ {print $3; exit}')
 [ -n "$ip" ] || { echo "Mapped DNS unavailable; start NetBridge v0.9 first" >&2; exit 1; }
 tmp=$(mktemp -d /tmp/asteroidlink-speed.XXXXXX)
-trap 'rm -f "$tmp/response" "$tmp/tls"; rmdir "$tmp"' EXIT
+tls_pid=
+cleanup() {
+    if [ -n "$tls_pid" ]; then
+        kill "$tls_pid" 2>/dev/null || :
+        wait "$tls_pid" 2>/dev/null || :
+    fi
+    rm -f "$tmp/request" "$tmp/response" "$tmp/tls"
+    rmdir "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 echo "Requesting $bytes bytes via $ip (verified TLS; timeout 180 seconds)"
 start=$(date +%s)
 rc=0
-printf 'GET /__down?bytes=%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$bytes" "$host" |
-    busybox timeout 180 openssl s_client -connect "$ip:443" -servername "$host" -verify_hostname "$host" -verify_return_error -quiet > "$tmp/response" 2> "$tmp/tls" || rc=$?
+printf 'GET /__down?bytes=%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$bytes" "$host" > "$tmp/request"
+openssl s_client -connect "$ip:443" -servername "$host" -verify_hostname "$host" -verify_return_error -quiet < "$tmp/request" > "$tmp/response" 2> "$tmp/tls" &
+tls_pid=$!
+# Some AsteroidOS BusyBox builds have no timeout applet.
+# Use only POSIX shell process supervision and sleep.
+ticks=0
+timed_out=0
+while kill -0 "$tls_pid" 2>/dev/null; do
+    if [ "$ticks" -ge 180 ]; then
+        timed_out=1
+        kill "$tls_pid" 2>/dev/null || :
+        sleep 1
+        kill -KILL "$tls_pid" 2>/dev/null || :
+        break
+    fi
+    sleep 1
+    ticks=$((ticks+1))
+done
+wait "$tls_pid" || rc=$?
+tls_pid=
+[ "$timed_out" -eq 0 ] || rc=124
 end=$(date +%s)
 status=$(head -n 1 "$tmp/response" | tr -d '\r')
 wire=$(wc -c < "$tmp/response")
