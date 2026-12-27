@@ -1,0 +1,33 @@
+name: Build native W100 NetBridge probe
+on:
+  pull_request:
+    paths:
+      - 'Watch/asteroidlink-probe.c'
+      - '.github/workflows/build-watch-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cross-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross compile ARMv7 hard-float binary in Debian
+        run: |
+          mkdir -p dist-watch
+          docker run --rm -v "$PWD:/src" -w /src debian:bookworm-slim bash -ec '
+            dpkg --add-architecture armhf
+            apt-get update
+            apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libdbus-1-dev:armhf pkg-config file ca-certificates
+            export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+            arm-linux-gnueabihf-gcc -std=c11 -O2 -Wall -Wextra -Werror -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard               $(pkg-config --cflags dbus-1) Watch/asteroidlink-probe.c -o dist-watch/asteroidlink-probe               -Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf $(pkg-config --libs dbus-1)
+            arm-linux-gnueabihf-strip dist-watch/asteroidlink-probe
+            file dist-watch/asteroidlink-probe
+            arm-linux-gnueabihf-readelf -h -l -d -V dist-watch/asteroidlink-probe
+            cd dist-watch && sha256sum asteroidlink-probe > SHA256SUMS
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsteroidLink-W100-native-probe
+          path: dist-watch/
+          if-no-files-found: error
