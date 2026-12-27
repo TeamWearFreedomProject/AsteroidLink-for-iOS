@@ -2,11 +2,18 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.10.0 — scoped automatic DNS and Entware access
+
+- Both iOS and native r7 add the exact Entware download hostname bin.entware.net to the existing public TCP 80/443 allowlist over Wi-Fi.
+- On managed dory TUN startup, switch only the observed ConnMan resolver symlink to a temporary mapped DNS resolver; restore it on stop, disconnect, lease expiry or service restart. The original ConnMan file is untouched. No default route or general UDP forwarding.
+- Host DNS lifecycle tests cover enable/restore, stale runtime file recovery, and refusal to overwrite foreign configuration. Real-device DNS, HTTPS feed download, and Entware package installation remain unverified.
+- See [docs/ENTWARE.md](docs/ENTWARE.md). Update **both** the IPA and native service.
+
 ## Version 0.9.1 — drain TCP data before closing (iOS-only)
 
 - dory benchmark confirmed 8 KiB HTTPS (18 s), but 32 KiB was truncated after 30632 body bytes with TCP Error 54. v0.9.1 separates TCP reads from the slower BLE transmission using a bounded 256 KiB per-stream staging buffer, with one BLE frame outstanding.
 - On TCP EOF/error, queued data and an outstanding receive are drained before CLOSE; diagnostics distinguish TCP bytes received and BLE writes acknowledged. This cannot recover bytes never received from the server.
-- Use the existing native r6 v0.9 service and speed script unchanged. Only the IPA needs updating. Actual 32/64 KiB test and iOS build pending.
+- Use the existing native r6 v0.9 service and speed script unchanged. Only the IPA needs updating. Device tests subsequently verified 32 KiB in 32 s and 64 KiB in 55 s, with full body and successful TLS exit.
 
 ## Version 0.9 — measured relay and scoped package-host access (experimental)
 

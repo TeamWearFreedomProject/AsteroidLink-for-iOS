@@ -116,7 +116,7 @@ struct ContentView: View {
                     netBridgePanel
                     connectionStatsPanel
                     diagnosticsPanel
-                    Text("Prototype 0.9.1 • NetBridge TCP試作。時計側デーモンの導入が必要。")
+                    Text("Prototype 0.10.0 • NetBridge TCP試作。時計側デーモンの導入が必要。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -230,7 +230,7 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!bluetooth.netBridgeEnabled && (!bluetooth.isConnected || !bluetooth.netBridgeAvailable))
-            Text("Wi-Fi限定 / 公開試験・配布サーバー3件 / TCP 80・443 / アプリ起動中のみ推奨。システム全体のDNS・デフォルトルートは未実装。")
+            Text("Wi-Fi限定 / 許可済み4ドメイン（Entware含む） / TCP 80・443 / アプリ起動中のみ推奨。対応する時計側ではDNSを自動設定。デフォルトルートは変更しません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -292,7 +292,7 @@ struct ContentView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer()
-                Text("v0.9.1").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("v0.10.0").font(.caption.bold()).foregroundStyle(.secondary)
             }
             Text("Watch your watch. Connect your way.")
                 .font(.subheadline)

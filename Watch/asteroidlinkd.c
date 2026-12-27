@@ -157,7 +157,7 @@ static uint8_t input[4096], output[32768];
 static size_t inlen, outlen;
 static time_t deadline;
 static const char *allowed="example.com";
-static const char *const managed_hosts[]={"example.com","speed.cloudflare.com","release.asteroidos.org"};
+static const char *const managed_hosts[]={"example.com","speed.cloudflare.com","release.asteroidos.org","bin.entware.net"};
 static unsigned long up, down;
 static void on_signal(int s) { (void)s; quit=1; }
 static void must(dbus_bool_t ok) { if (!ok) { fputs("D-Bus allocation failed\n", stderr); exit(1); } }
@@ -524,8 +524,8 @@ int main(int argc,char **argv) {
     if(!pending) return 1;
     listener=make_listener(1080); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
     http_listener=make_listener(8080); if(http_listener<0) { perror("HTTP bind 127.0.0.1:8080"); close(listener); return 1; }
-    printf("Native NetBridge r6 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
-    if(managed) printf("Auto NetBridge: enrolled peer %s; allow=example.com,speed.cloudflare.com,release.asteroidos.org; waiting for iPhone ON\n",peer_path);
+    printf("Native NetBridge r7 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
+    if(managed) printf("Auto NetBridge: enrolled peer %s; allow=example.com,speed.cloudflare.com,release.asteroidos.org,bin.entware.net; waiting for iPhone ON\n",peer_path);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);

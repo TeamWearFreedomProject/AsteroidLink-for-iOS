@@ -238,7 +238,7 @@ final class NetBridgeProxy {
     }
 
     private func validPublicHost(_ host: String) -> Bool {
-        ["example.com", "speed.cloudflare.com", "release.asteroidos.org"].contains(host.lowercased())
+        ["example.com", "speed.cloudflare.com", "release.asteroidos.org", "bin.entware.net"].contains(host.lowercased())
     }
 
     private static func resolvePublicIPv4(_ host: String) -> IPv4Address? {

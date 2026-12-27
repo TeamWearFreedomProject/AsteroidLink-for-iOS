@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-time opt-in installer; run from the unpacked v0.8 native artifact.
+# One-time opt-in installer; run from the unpacked v0.10 native artifact.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BASE=/opt/asteroidlink-auto
@@ -11,10 +11,12 @@ command -v systemctl >/dev/null || fail "systemd required"
 if [ "${1:-}" = --uninstall ] && [ "$#" = 1 ]; then
     if [ -f "$UNIT" ]; then
         systemctl disable --now "$NAME" || fail "service could not be stopped; files retained"
+        if [ -x "$BASE/dns-control.sh" ]; then "$BASE/dns-control.sh" restore || fail "resolver restore failed; files retained"; fi
         rm -f "$UNIT"
         systemctl daemon-reload
     fi
-    rm -f "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/peer.conf"
+    if [ -x "$BASE/dns-control.sh" ]; then "$BASE/dns-control.sh" restore || fail "resolver restore failed; files retained"; fi
+    rm -f "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/peer.conf"
     if [ -d "$BASE" ]; then rmdir "$BASE" || fail "directory not empty; retained"; fi
     echo "Auto NetBridge removed"
     exit 0
@@ -30,7 +32,7 @@ if pidof asteroidlinkd >/dev/null 2>&1 || pidof al-tun >/dev/null 2>&1 || ip lin
     fail "stop prior manual daemon/TUN before installing"
 fi
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-for f in asteroidlinkd tun-session.sh netbridge-tun-test.yml asteroidlink-auto.service; do
+for f in asteroidlinkd tun-session.sh dns-control.sh netbridge-tun-test.yml asteroidlink-auto.service; do
     [ -f "$SRC/$f" ] || fail "missing $f from artifact"
 done
 expected=ac9ab40d3be1e860f3ae7c86e246f5ce1f12034d7d79419bf4e5f294b7166d75
@@ -40,11 +42,14 @@ actual=$(sha256sum /tmp/al-tun | cut -d ' ' -f 1)
 umask 077
 # Minimal AsteroidOS images may not have /opt yet.
 mkdir -p /opt
+[ ! -L /opt ] && [ "$(stat -c %u /opt)" = 0 ] || fail "/opt must be a root-owned directory"
+chmod go-w /opt
 mkdir "$BASE"
 rollback() {
     trap - EXIT
     systemctl disable --now "$NAME" >/dev/null 2>&1 || :
-    rm -f "$UNIT" "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/peer.conf"
+    if [ -x "$BASE/dns-control.sh" ]; then "$BASE/dns-control.sh" restore || fail "rollback DNS restore failed; files retained"; fi
+    rm -f "$UNIT" "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/peer.conf"
     rmdir "$BASE" 2>/dev/null || :
     systemctl daemon-reload >/dev/null 2>&1 || :
 }
@@ -53,7 +58,8 @@ cp "$SRC/asteroidlinkd" "$BASE/asteroidlinkd"
 cp /tmp/al-tun "$BASE/al-tun"
 cp "$SRC/netbridge-tun-test.yml" "$BASE/al-tun.yml"
 cp "$SRC/tun-session.sh" "$BASE/tun-session.sh"
-chmod 755 "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/tun-session.sh"
+cp "$SRC/dns-control.sh" "$BASE/dns-control.sh"
+chmod 755 "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/tun-session.sh" "$BASE/dns-control.sh"
 printf 'ASTEROIDLINK_PEER=%s\n' "$peer" > "$BASE/peer.conf"
 cp "$SRC/asteroidlink-auto.service" "$UNIT"
 chmod 644 "$UNIT"

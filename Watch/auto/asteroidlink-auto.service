@@ -10,7 +10,9 @@ User=root
 EnvironmentFile=/opt/asteroidlink-auto/peer.conf
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 RuntimeDirectory=asteroidlink
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0755
+ExecStartPre=/opt/asteroidlink-auto/dns-control.sh restore
+ExecStopPost=/opt/asteroidlink-auto/dns-control.sh restore
 ExecStart=/opt/asteroidlink-auto/asteroidlinkd --auto-tun ${ASTEROIDLINK_PEER}
 Restart=always
 RestartSec=3

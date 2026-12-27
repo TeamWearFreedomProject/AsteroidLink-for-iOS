@@ -10,6 +10,7 @@ fail() { echo "Auto NetBridge: $*" >&2; exit 1; }
 cleanup() {
     trap '' INT TERM HUP
     rm -f "$READY"
+    "$BASE/dns-control.sh" restore || echo "Auto NetBridge: DNS restore failed" >&2
     if [ -n "$child" ]; then
         kill "$child" 2>/dev/null || :
         wait "$child" 2>/dev/null || :
@@ -36,9 +37,10 @@ done
 ip route add 198.18.0.2/32 dev "$IFACE" || fail "DNS test route failed"
 ip route add 198.19.0.0/24 dev "$IFACE" || fail "mapped IP test route failed"
 kill -0 "$child" 2>/dev/null || fail "HEV exited"
+"$BASE/dns-control.sh" enable || fail "DNS setup failed"
 umask 077
 : > "$READY"
-echo "Auto NetBridge: isolated TUN ready"
+echo "Auto NetBridge: scoped TUN and DNS ready"
 # Keep a foreground shell so TERM calls cleanup promptly (wait may defer traps
 # on some shells, so use a short polling interval).
 while kill -0 "$child" 2>/dev/null; do sleep 1; done

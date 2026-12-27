@@ -8,6 +8,7 @@ on:
       - 'Watch/auto/**'
       - 'Watch/netbridge-tun-test.yml'
       - 'Watch/netbridge-speed.sh'
+      - 'Tests/test-netbridge-dns.sh'
       - '.github/workflows/build-watch-probe.yml'
   workflow_dispatch:
 permissions:
@@ -17,6 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Test scoped DNS lifecycle
+        run: sh Tests/test-netbridge-dns.sh
       - name: Cross compile ARMv7 hard-float binary in Debian
         run: |
           mkdir -p dist-watch
@@ -39,13 +42,14 @@ jobs:
         run: |
           sh -n Watch/auto/install-auto.sh
           sh -n Watch/auto/tun-session.sh
+          sh -n Watch/auto/dns-control.sh
           sh -n Watch/netbridge-speed.sh
-          cp Watch/auto/install-auto.sh Watch/auto/tun-session.sh Watch/auto/asteroidlink-auto.service Watch/netbridge-tun-test.yml Watch/netbridge-speed.sh dist-watch/
+          cp Watch/auto/install-auto.sh Watch/auto/tun-session.sh Watch/auto/dns-control.sh Watch/auto/asteroidlink-auto.service Watch/netbridge-tun-test.yml Watch/netbridge-speed.sh dist-watch/
           cd dist-watch
-          sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck install-auto.sh tun-session.sh asteroidlink-auto.service netbridge-tun-test.yml netbridge-speed.sh > SHA256SUMS
+          sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck install-auto.sh tun-session.sh dns-control.sh asteroidlink-auto.service netbridge-tun-test.yml netbridge-speed.sh > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: AsteroidLink-W100-native-v0.9
+          name: AsteroidLink-W100-native-v0.10
           path: dist-watch/
           if-no-files-found: error
           retention-days: 7
