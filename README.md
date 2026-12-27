@@ -2,10 +2,15 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.7 — temporary watch-side supervisor
+
+- One foreground command starts both r4 and HEV and adds only scoped test routes. Stops both children on shutdown or failure; real-watch testing pending. No new binaries, IPA or permanent services. See [docs/NATIVE-SUPERVISOR.md](docs/NATIVE-SUPERVISOR.md).
+- v0.6 confirmed on dory: OpenSSL verified the certificate/hostname and received HTTP 200 OK via TUN without application proxy settings.
+
 ## Version 0.6 — isolated TUN experiment (watch-side)
 
 - Device testing confirmed on-watch HTTP and temporary TUN creation on Linux 3.10.40 ARMv7. HTTPS via BusyBox wget proxy remains unresolved.
-- Experimental third-party HEV SOCKS5 tunnel configuration for mapped DNS and scoped IPv4 routes; no default route or system DNS changes. No iPhone or native daemon rebuild. See [docs/NATIVE-TUN.md](docs/NATIVE-TUN.md). Not yet device-tested.
+- Experimental third-party HEV SOCKS5 tunnel configuration for mapped DNS and scoped IPv4 routes; no default route or system DNS changes. No iPhone or native daemon rebuild. See [docs/NATIVE-TUN.md](docs/NATIVE-TUN.md). Validated on dory with a scoped HTTPS request returning HTTP 200 OK.
 
 ## Version 0.5 — native Linux application proxy (experimental watch-side milestone)
 

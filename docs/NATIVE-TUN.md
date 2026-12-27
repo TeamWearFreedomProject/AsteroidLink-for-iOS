@@ -1,8 +1,10 @@
 # v0.6 — isolated IPv4 TUN and mapped DNS experiment
 
+**Device result:** HEV 2.21.0 started on dory, mapped DNS returned 198.19.0.0, and OpenSSL verified the example.com certificate/hostname and received HTTP 200 OK via TUN. See [v0.7 supervisor](NATIVE-SUPERVISOR.md) for simplified startup.
+
 On dory, Linux 3.10.40 ARMv7, root, native r4 wget HTTP 577 bytes succeeded, and TUNSETIFF alprobe0 succeeded. BusyBox wget HTTPS tried direct DNS. No default route was present. This experiment is NOT a general VPN.
 
-Use the existing native r4 daemon and iOS v0.4.1. No app or daemon rebuild. The third-party [HEV Socks5 Tunnel 2.21.0](https://github.com/heiher/hev-socks5-tunnel/releases/tag/2.21.0) supplies userspace TCP and mapped DNS. It is not authored by this project and is not yet verified on the old dory kernel. Download its Linux arm32hf release asset separately, check the upstream published SHA256, and run only on your own test watch. Do not use an Android or arm64 binary. Do not install anything permanently.
+Use the existing native r4 daemon and iOS v0.4.1. No app or daemon rebuild. The third-party [HEV Socks5 Tunnel 2.21.0](https://github.com/heiher/hev-socks5-tunnel/releases/tag/2.21.0) supplies userspace TCP and mapped DNS. It is not authored by this project and was verified for this single scoped HTTPS test on the old dory kernel. Download its Linux arm32hf release asset separately, check the upstream published SHA256, and run only on your own test watch. Do not use an Android or arm64 binary. Do not install anything permanently.
 
 ```powershell
 Get-FileHash .\hev-socks5-tunnel-linux-arm32hf -Algorithm SHA256
