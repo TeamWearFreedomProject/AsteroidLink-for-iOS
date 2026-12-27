@@ -18,7 +18,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src debian:bookworm-slim bash -ec '
             dpkg --add-architecture armhf
             apt-get update
-            apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libdbus-1-dev:armhf pkg-config file ca-certificates
+            apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross libdbus-1-dev:armhf pkg-config:amd64 file ca-certificates
             export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
             arm-linux-gnueabihf-gcc -std=c11 -O2 -Wall -Wextra -Werror -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard               $(pkg-config --cflags dbus-1) Watch/asteroidlink-probe.c -o dist-watch/asteroidlink-probe               -Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf $(pkg-config --libs dbus-1)
             arm-linux-gnueabihf-strip dist-watch/asteroidlink-probe
