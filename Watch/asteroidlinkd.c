@@ -25,7 +25,7 @@
 #define NTF SVC "/char0"
 #define WRT SVC "/char1"
 #define WIDE SVC "/char2"
-#define CTRL SVC "/char3"
+#define GATT_TUN_CONTROL_PATH SVC "/char3"
 #define TERM_CHAR SVC "/char4"
 #define TUN_READY "/run/asteroidlink/tun-ready"
 #define GI "org.bluez.GattCharacteristic1"
@@ -208,7 +208,7 @@ static void control_flags(DBusMessageIter *a) {
 }
 static void properties(DBusMessageIter *a,const char *path) {
     if (!strcmp(path,SVC)) { prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "1"); prop_b(a,"Primary",TRUE); }
-    else if(!strcmp(path,CTRL)||!strcmp(path,TERM_CHAR)) {
+    else if(!strcmp(path,GATT_TUN_CONTROL_PATH)||!strcmp(path,TERM_CHAR)) {
         prop_s(a,"UUID",DBUS_TYPE_STRING,!strcmp(path,TERM_CHAR)?UUID "6":UUID "5");
         prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC); control_flags(a); prop_b(a,"Notifying",FALSE);
     } else {
@@ -465,11 +465,11 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
     const char *sender=dbus_message_get_sender(m);
     if(!sender||strcmp(sender,owner)) { send_msg(dbus_message_new_error(m,DBUS_ERROR_ACCESS_DENIED,"Only BlueZ")); return DBUS_HANDLER_RESULT_HANDLED; }
     const char *path=dbus_message_get_path(m);
-    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE), ctrl=managed&&path&&!strcmp(path,CTRL), term=managed&&path&&!strcmp(path,TERM_CHAR);
+    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE), ctrl=managed&&path&&!strcmp(path,GATT_TUN_CONTROL_PATH), term=managed&&path&&!strcmp(path,TERM_CHAR);
     DBusMessage *r=NULL; DBusMessageIter i,a;
     if(path&&!strcmp(path,ROOT)&&dbus_message_is_method_call(m,OI,"GetManagedObjects")) {
         r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
-        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); if(managed) { object(&a,CTRL,GI); object(&a,TERM_CHAR,GI); } close_c(&i,&a);
+        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); if(managed) { object(&a,GATT_TUN_CONTROL_PATH,GI); object(&a,TERM_CHAR,GI); } close_c(&i,&a);
     } else if((svc||ntf||wrt||wide||ctrl||term)&&dbus_message_is_method_call(m,PI,"GetAll")) {
         const char *iface=NULL;
         if(!dbus_message_get_args(m,NULL,DBUS_TYPE_STRING,&iface,DBUS_TYPE_INVALID)||strcmp(iface,svc?SI:GI))
