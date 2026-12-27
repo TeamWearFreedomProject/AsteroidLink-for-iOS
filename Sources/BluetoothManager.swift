@@ -423,7 +423,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.9 起動")
+        log("AsteroidLink v0.9.1 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {

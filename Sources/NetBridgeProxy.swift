@@ -14,6 +14,7 @@ final class NetBridgeProxy {
     private let resolver = DispatchQueue(label: "org.teamwearfreedom.netbridge.dns", qos: .utility, attributes: .concurrent)
     private var resolving: [UInt16: UUID] = [:]
     private var connections: [UInt16: NWConnection] = [:]
+    private var buffers: [UInt16: NetBridgeReceiveBuffer] = [:]
     private var active = false
     private var receivePayloadLimit = 384
     private var openedAt: [UInt16: Date] = [:]
@@ -33,6 +34,7 @@ final class NetBridgeProxy {
             self.active = false
             let all = Array(self.connections.values)
             self.connections.removeAll()
+            self.buffers.removeAll()
             self.resolving.removeAll()
             self.openedAt.removeAll()
             self.bytesUp.removeAll()
@@ -53,8 +55,7 @@ final class NetBridgeProxy {
                 conn.send(content: frame.payload, completion: .contentProcessed { [weak self] error in
                     guard let self, self.active, self.connections[frame.streamID] === conn else { return }
                     if let error {
-                        self.report("TCP書き込みエラー: \(error.localizedDescription)")
-                        self.close(frame.streamID)
+                        self.markTerminal(frame.streamID, connection: conn, reason: "TCP write: \(error.localizedDescription)")
                     } else {
                         self.bytesUp[frame.streamID, default: 0] += frame.payload.count
                         self.reportTraffic(up: frame.payload.count, down: 0)
@@ -86,7 +87,8 @@ final class NetBridgeProxy {
             fail(frame.streamID, reason: "Host not permitted")
             return
         }
-        guard connections[frame.streamID] == nil, resolving[frame.streamID] == nil,
+        guard connections.count + resolving.count < 4,
+              connections[frame.streamID] == nil, resolving[frame.streamID] == nil,
               let nwPort = NWEndpoint.Port(rawValue: port) else {
             fail(frame.streamID, reason: "Invalid or duplicate stream")
             return
@@ -117,21 +119,33 @@ final class NetBridgeProxy {
         // Pin the validated numeric address; do not resolve the hostname again.
         let conn = NWConnection(host: .ipv4(address), port: port, using: params)
         connections[id] = conn
+        buffers[id] = NetBridgeReceiveBuffer()
         openedAt[id] = Date()
         bytesUp[id] = 0
         bytesDown[id] = 0
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn, self.active,
-                  self.connections[id] === conn else { return }
+                  self.connections[id] === conn, let buffer = self.buffers[id] else { return }
             switch state {
             case .ready:
+                guard !buffer.ready, buffer.terminal == nil else { return }
+                buffer.ready = true
                 self.emit(BridgeFrame(kind: .openOK, streamID: id, payload: Data()))
                 self.receiveMore(id, connection: conn)
             case .failed(let error):
-                self.fail(id, reason: error.localizedDescription)
-                self.close(id)
+                if buffer.ready {
+                    self.markTerminal(id, connection: conn, reason: String(describing: error))
+                } else {
+                    self.fail(id, reason: error.localizedDescription)
+                    self.close(id, informWatch: false)
+                }
             case .cancelled:
-                self.connections.removeValue(forKey: id)
+                if buffer.ready {
+                    self.markTerminal(id, connection: conn, reason: "TCP cancelled")
+                } else {
+                    self.fail(id, reason: "TCP cancelled")
+                    self.close(id, informWatch: false)
+                }
             default: break
             }
         }
@@ -139,33 +153,68 @@ final class NetBridgeProxy {
     }
 
     private func receiveMore(_ id: UInt16, connection conn: NWConnection) {
-        guard active, connections[id] === conn else { return }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: receivePayloadLimit) {
+        guard active, connections[id] === conn, let buffer = buffers[id],
+              buffer.ready, buffer.terminal == nil, !buffer.reading,
+              buffer.available > 0 else { return }
+        buffer.reading = true
+        let maximum = min(16 * 1024, buffer.available)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: maximum) {
             [weak self, weak conn] content, _, complete, error in
-            guard let self, let conn, self.active,
-                  self.connections[id] === conn else { return }
-            let advance: () -> Void = { [weak self, weak conn] in
-                guard let self, let conn else { return }
-                self.queue.async {
-                    guard self.active, self.connections[id] === conn else { return }
-                    if complete || error != nil {
-                        let seconds = Int(Date().timeIntervalSince(self.openedAt[id] ?? Date()))
-                        let cause = error.map { String(describing: $0) } ?? "TCP EOF"
-                        self.report("stream \(id): \(cause); \(seconds)s; up=\(self.bytesUp[id, default: 0]) down=\(self.bytesDown[id, default: 0])")
-                        self.close(id)
-                    } else {
-                        self.receiveMore(id, connection: conn)
-                    }
+            guard let self, let conn, self.active, self.connections[id] === conn,
+                  let buffer = self.buffers[id], buffer.reading else { return }
+            buffer.reading = false
+            if let content, !content.isEmpty, !buffer.append(content) {
+                self.markTerminal(id, connection: conn, reason: "receive buffer limit")
+                return
+            }
+            if complete || error != nil {
+                self.markTerminal(id, connection: conn, reason: error.map { String(describing: $0) } ?? "TCP EOF")
+            } else {
+                self.drain(id, connection: conn)
+                self.receiveMore(id, connection: conn)
+            }
+        }
+    }
+
+    // A TCP terminal state may precede completion of an outstanding receive.
+    // Keep that receive and all already-buffered bytes; never allow an error
+    // callback to jump ahead of BLE data that has not been acknowledged.
+    private func markTerminal(_ id: UInt16, connection conn: NWConnection, reason: String) {
+        guard active, connections[id] === conn, let buffer = buffers[id] else { return }
+        if buffer.terminal == nil {
+            buffer.terminal = reason
+            report("TCP終了: \(reason); BLE転送を完了します")
+            if buffer.reading {
+                queue.asyncAfter(deadline: .now() + 5) { [weak self, weak conn] in
+                    guard let self, let conn, self.connections[id] === conn,
+                          let current = self.buffers[id], current.reading else { return }
+                    current.reading = false
+                    self.drain(id, connection: conn)
                 }
             }
-            if let content, !content.isEmpty {
-                self.bytesDown[id, default: 0] += content.count
-                self.reportTraffic(up: 0, down: content.count)
-                // Only read the next TCP chunk once the last BLE fragment is acknowledged.
-                self.emit(BridgeFrame(kind: .data, streamID: id, payload: content), completion: advance)
-            } else {
-                advance()
-            }
+        }
+        drain(id, connection: conn)
+    }
+
+    private func drain(_ id: UInt16, connection conn: NWConnection) {
+        guard active, connections[id] === conn, let buffer = buffers[id] else { return }
+        if let data = buffer.next(maxPayload: receivePayloadLimit) {
+            emit(BridgeFrame(kind: .data, streamID: id, payload: data), completion: { [weak self, weak conn] in
+                guard let self, let conn else { return }
+                self.queue.async {
+                    guard self.active, self.connections[id] === conn,
+                          let current = self.buffers[id] else { return }
+                    let acknowledged = current.acknowledge()
+                    self.bytesDown[id, default: 0] += acknowledged
+                    self.reportTraffic(up: 0, down: acknowledged)
+                    self.drain(id, connection: conn)
+                    self.receiveMore(id, connection: conn)
+                }
+            })
+        } else if buffer.canFinish {
+            let seconds = Int(Date().timeIntervalSince(openedAt[id] ?? Date()))
+            report("stream \(id): \(buffer.terminal ?? "TCP EOF"); \(seconds)s; up=\(bytesUp[id, default: 0]) tcpRx=\(buffer.received) bleAck=\(buffer.acknowledged)")
+            close(id)
         }
     }
 
@@ -173,6 +222,7 @@ final class NetBridgeProxy {
         resolving.removeValue(forKey: id)
         guard let conn = connections.removeValue(forKey: id) else { return }
         conn.cancel()
+        buffers.removeValue(forKey: id)
         openedAt.removeValue(forKey: id)
         bytesUp.removeValue(forKey: id)
         bytesDown.removeValue(forKey: id)

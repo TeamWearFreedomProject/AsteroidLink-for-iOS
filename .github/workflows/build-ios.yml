@@ -29,6 +29,11 @@ jobs:
       - name: Generate app icon
         run: swift scripts/generate_app_icon.swift
 
+      - name: Test bounded receive buffer
+        run: |
+          swiftc Sources/NetBridgeReceiveBuffer.swift Tests/NetBridgeReceiveBufferTest.swift -o "$RUNNER_TEMP/netbridge-buffer-test"
+          "$RUNNER_TEMP/netbridge-buffer-test"
+
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 

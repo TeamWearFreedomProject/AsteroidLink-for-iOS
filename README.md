@@ -2,6 +2,12 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.9.1 — drain TCP data before closing (iOS-only)
+
+- dory benchmark confirmed 8 KiB HTTPS (18 s), but 32 KiB was truncated after 30632 body bytes with TCP Error 54. v0.9.1 separates TCP reads from the slower BLE transmission using a bounded 256 KiB per-stream staging buffer, with one BLE frame outstanding.
+- On TCP EOF/error, queued data and an outstanding receive are drained before CLOSE; diagnostics distinguish TCP bytes received and BLE writes acknowledged. This cannot recover bytes never received from the server.
+- Use the existing native r6 v0.9 service and speed script unchanged. Only the IPA needs updating. Actual 32/64 KiB test and iOS build pending.
+
 ## Version 0.9 — measured relay and scoped package-host access (experimental)
 
 - Managed watch r6 and iOS v0.9 permit exactly example.com, speed.cloudflare.com and release.asteroidos.org on TCP 80/443 over Wi-Fi. The iPhone resolves an approved hostname, rejects special-use IPv4 addresses and pins the chosen numeric address for TCP. No arbitrary network destinations.
