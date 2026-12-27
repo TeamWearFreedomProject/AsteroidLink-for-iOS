@@ -12,6 +12,9 @@ final class NetBridgeProxy {
     private let queue = DispatchQueue(label: "org.teamwearfreedom.netbridge", qos: .userInitiated)
     private var connections: [UInt16: NWConnection] = [:]
     private var active = false
+    private var openedAt: [UInt16: Date] = [:]
+    private var bytesUp: [UInt16: Int] = [:]
+    private var bytesDown: [UInt16: Int] = [:]
 
     func start() {
         queue.async {
@@ -25,6 +28,9 @@ final class NetBridgeProxy {
             self.active = false
             let all = Array(self.connections.values)
             self.connections.removeAll()
+            self.openedAt.removeAll()
+            self.bytesUp.removeAll()
+            self.bytesDown.removeAll()
             all.forEach { $0.cancel() }
             self.report("NetBridgeを停止")
         }
@@ -44,6 +50,7 @@ final class NetBridgeProxy {
                         self.report("TCP書き込みエラー: \(error.localizedDescription)")
                         self.close(frame.streamID)
                     } else {
+                        self.bytesUp[frame.streamID, default: 0] += frame.payload.count
                         self.reportTraffic(up: frame.payload.count, down: 0)
                     }
                 })
@@ -83,6 +90,9 @@ final class NetBridgeProxy {
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         let id = frame.streamID
         connections[id] = conn
+        openedAt[id] = Date()
+        bytesUp[id] = 0
+        bytesDown[id] = 0
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn, self.active,
                   self.connections[id] === conn else { return }
@@ -109,9 +119,13 @@ final class NetBridgeProxy {
                   self.connections[id] === conn else { return }
             if let content, !content.isEmpty {
                 self.emit(BridgeFrame(kind: .data, streamID: id, payload: content))
+                self.bytesDown[id, default: 0] += content.count
                 self.reportTraffic(up: 0, down: content.count)
             }
             if complete || error != nil {
+                let seconds = Int(Date().timeIntervalSince(self.openedAt[id] ?? Date()))
+                let cause = error.map { String(describing: $0) } ?? "TCP EOF"
+                self.report("stream \(id): \(cause); \(seconds)s; up=\(self.bytesUp[id, default: 0]) down=\(self.bytesDown[id, default: 0])")
                 self.close(id)
             } else {
                 self.receiveMore(id, connection: conn)
@@ -122,6 +136,9 @@ final class NetBridgeProxy {
     private func close(_ id: UInt16, informWatch: Bool = true) {
         guard let conn = connections.removeValue(forKey: id) else { return }
         conn.cancel()
+        openedAt.removeValue(forKey: id)
+        bytesUp.removeValue(forKey: id)
+        bytesDown.removeValue(forKey: id)
         if informWatch {
             emit(BridgeFrame(kind: .close, streamID: id, payload: Data()))
         }

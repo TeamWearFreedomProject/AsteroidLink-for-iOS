@@ -2,6 +2,12 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.4.1 — adaptive BLE writes (experimental)
+
+- Optional W100 r3 wide-write GATT characteristic; use the negotiated CoreBluetooth write limit up to 244 bytes, with 20-byte legacy fallback. This aims to reduce TLS handshake latency and is not yet device-tested.
+- Log iPhone TCP close reason and per-stream byte counts; no TLS validation bypass.
+- Native probe and SOCKS5 HTTP have been tested on the W100, but complete HTTPS transfer has not yet succeeded.
+
 ## Version 0.3 — NetBridge foundation (experimental)
 
 - New iOS app icon generated automatically during Xcode build.

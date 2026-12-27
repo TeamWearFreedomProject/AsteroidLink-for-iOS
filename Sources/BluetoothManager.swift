@@ -61,6 +61,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private let netBridgeServiceUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290001")
     private let watchNotifyUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290002")
     private let watchWriteUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290003")
+    private let watchWideWriteUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290004")
     private var watchNotifyCharacteristic: CBCharacteristic?
     private var watchWriteCharacteristic: CBCharacteristic?
     private var netBridgeDecoder = BridgeFrameDecoder()
@@ -91,13 +92,16 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         netBridgeProxy.onStatus = { [weak self] message in
             self?.netBridgeStatus = message
+            self?.log("NetBridge: \(message)")
         }
         netBridgeProxy.onTraffic = { [weak self] uploaded, downloaded in
             self?.bridgeUploadedBytes += uploaded
             self?.bridgeDownloadedBytes += downloaded
         }
         netBridgeProxy.start()
-        log("NetBridge有効化（Wi-Fiのみ・TCP 80/443）")
+        if let peripheral = connectedPeripheral, let characteristic = watchWriteCharacteristic {
+            log("NetBridge有効化（Wi-Fiのみ・TCP 80/443）/ BLE書き込み最大 \(bridgeChunkSize(peripheral, characteristic: characteristic)) bytes")
+        }
     }
 
     private func stopNetBridge(_ reason: String) {
@@ -110,11 +114,19 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         writeInFlight = false
     }
 
+    private func bridgeChunkSize(_ peripheral: CBPeripheral, characteristic: CBCharacteristic) -> Int {
+        // The optional wide UUID is advertised only by compatible native daemons.
+        // Bound by the smaller no-response length to avoid ATT long/prepared writes.
+        let cap = characteristic.uuid == watchWideWriteUUID ? 244 : 20
+        return max(1, min(cap, min(peripheral.maximumWriteValueLength(for: .withResponse),
+                                   peripheral.maximumWriteValueLength(for: .withoutResponse))))
+    }
+
     private func sendBridgeFrame(_ frame: BridgeFrame) {
         guard netBridgeEnabled, let data = frame.encode(),
               let characteristic = watchWriteCharacteristic,
               let peripheral = connectedPeripheral else { return }
-        let chunkSize = max(1, min(20, peripheral.maximumWriteValueLength(for: .withResponse)))
+        let chunkSize = bridgeChunkSize(peripheral, characteristic: characteristic)
         guard writeQueueBytes + data.count <= 32768 else {
             stopNetBridge("書き込みキューが上限に達しました。再起動してください")
             return
@@ -336,7 +348,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.3 起動")
+        log("AsteroidLink v0.4.1 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -533,7 +545,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             } else if service.uuid == timeServiceUUID {
                 peripheral.discoverCharacteristics([timeSetUUID], for: service)
             } else if service.uuid == netBridgeServiceUUID {
-                peripheral.discoverCharacteristics([watchNotifyUUID, watchWriteUUID], for: service)
+                peripheral.discoverCharacteristics([watchNotifyUUID, watchWriteUUID, watchWideWriteUUID], for: service)
             }
         }
         status = "接続済み。対応機能を確認中…"
@@ -562,8 +574,9 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                     watchNotifyCharacteristic = characteristic
                     peripheral.setNotifyValue(true, for: characteristic)
                 }
-                if characteristic.uuid == watchWriteUUID &&
-                   characteristic.properties.contains(.write) {
+                if characteristic.properties.contains(.write) &&
+                   (characteristic.uuid == watchWideWriteUUID ||
+                    (characteristic.uuid == watchWriteUUID && watchWriteCharacteristic?.uuid != watchWideWriteUUID)) {
                     watchWriteCharacteristic = characteristic
                 }
                 netBridgeAvailable = watchNotifyCharacteristic != nil &&
@@ -673,7 +686,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
-        if characteristic.uuid == watchWriteUUID {
+        if characteristic.uuid == watchWriteUUID || characteristic.uuid == watchWideWriteUUID {
             writeInFlight = false
             if let error {
                 stopNetBridge("BLE書き込み失敗: \(describe(error))")

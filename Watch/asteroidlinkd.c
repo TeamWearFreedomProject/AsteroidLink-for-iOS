@@ -21,6 +21,7 @@
 #define SVC ROOT "/service0"
 #define NTF SVC "/char0"
 #define WRT SVC "/char1"
+#define WIDE SVC "/char2"
 #define GI "org.bluez.GattCharacteristic1"
 #define SI "org.bluez.GattService1"
 #define PI "org.freedesktop.DBus.Properties"
@@ -69,7 +70,7 @@ static void properties(DBusMessageIter *a,const char *path) {
     if (!strcmp(path,SVC)) { prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "1"); prop_b(a,"Primary",TRUE); }
     else {
         bool notify=!strcmp(path,NTF);
-        prop_s(a,"UUID",DBUS_TYPE_STRING,notify?UUID "2":UUID "3");
+        prop_s(a,"UUID",DBUS_TYPE_STRING,notify?UUID "2":(!strcmp(path,WIDE)?UUID "4":UUID "3"));
         prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC);
         prop_flags(a,notify); prop_b(a,"Notifying",notify&&subscribed);
     }
@@ -249,12 +250,12 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
     const char *sender=dbus_message_get_sender(m);
     if(!sender||strcmp(sender,owner)) { send_msg(dbus_message_new_error(m,DBUS_ERROR_ACCESS_DENIED,"Only BlueZ")); return DBUS_HANDLER_RESULT_HANDLED; }
     const char *path=dbus_message_get_path(m);
-    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT);
+    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE);
     DBusMessage *r=NULL; DBusMessageIter i,a;
     if(path&&!strcmp(path,ROOT)&&dbus_message_is_method_call(m,OI,"GetManagedObjects")) {
         r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
-        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); close_c(&i,&a);
-    } else if((svc||ntf||wrt)&&dbus_message_is_method_call(m,PI,"GetAll")) {
+        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); close_c(&i,&a);
+    } else if((svc||ntf||wrt||wide)&&dbus_message_is_method_call(m,PI,"GetAll")) {
         const char *iface=NULL;
         if(!dbus_message_get_args(m,NULL,DBUS_TYPE_STRING,&iface,DBUS_TYPE_INVALID)||strcmp(iface,svc?SI:GI))
             r=dbus_message_new_error(m,DBUS_ERROR_INVALID_ARGS,"Unknown interface");
@@ -265,11 +266,13 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
         subscribed=false; end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
-    } else if(wrt&&dbus_message_is_method_call(m,GI,"WriteValue")) {
+    } else if((wrt||wide)&&dbus_message_is_method_call(m,GI,"WriteValue")) {
         const uint8_t *p=NULL; int n=0;
         if(!dbus_message_has_signature(m,"aya{sv}")||!dbus_message_iter_init(m,&i)) goto invalid;
         dbus_message_iter_recurse(&i,&a); dbus_message_iter_get_fixed_array(&a,&p,&n);
-        if(n<=0||n>20||!subscribed||!feed(p,(size_t)n)) { end_client(true); goto invalid; }
+        if(n<=0||n>(wide?244:20)||!subscribed||!feed(p,(size_t)n)) { end_client(true); goto invalid; }
+        static int largest=0;
+        if(n>largest) { largest=n; printf("Largest BLE write: %d bytes (%s)\\n",n,wide?"wide":"legacy"); }
         r=dbus_message_new_method_return(m);
     } else r=dbus_message_new_error(m,DBUS_ERROR_UNKNOWN_METHOD,"Unsupported method");
     send_msg(r); return DBUS_HANDLER_RESULT_HANDLED;
@@ -301,7 +304,7 @@ int main(int argc,char **argv) {
     DBusPendingCall *pending=NULL; must(dbus_connection_send_with_reply(bus,m,&pending,15000)); dbus_message_unref(m);
     if(!pending) return 1;
     listener=make_listener(); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
-    printf("Native NetBridge SOCKS5 r2 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
+    printf("Native NetBridge SOCKS5 r3 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);

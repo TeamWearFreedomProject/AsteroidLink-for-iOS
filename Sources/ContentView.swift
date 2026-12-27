@@ -116,7 +116,7 @@ struct ContentView: View {
                     netBridgePanel
                     connectionStatsPanel
                     diagnosticsPanel
-                    Text("Prototype 0.3 • NetBridge TCP試作。時計側デーモンの導入が必要。")
+                    Text("Prototype 0.4.1 • NetBridge TCP試作。時計側デーモンの導入が必要。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -285,7 +285,7 @@ struct ContentView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer()
-                Text("v0.3").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("v0.4.1").font(.caption.bold()).foregroundStyle(.secondary)
             }
             Text("Watch your watch. Connect your way.")
                 .font(.subheadline)
