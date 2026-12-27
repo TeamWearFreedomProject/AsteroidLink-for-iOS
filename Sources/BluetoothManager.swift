@@ -22,6 +22,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var status = "時計を探す準備中"
     @Published private(set) var isScanning = false
     @Published private(set) var isConnected = false
+    @Published private(set) var isConnecting = false
     @Published private(set) var connectedName: String?
     @Published private(set) var batteryLevel: Int?
     @Published private(set) var canSyncTime = false
@@ -58,7 +59,6 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private var lastTimeSyncAt: Date?
     private var timeSyncOrigin = "手動"
     private var userDisconnected = false
-    private var isConnecting = false
     private var didSyncThisConnection = false
 
     private let netBridgeServiceUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290001")
@@ -222,13 +222,14 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
 
     /// Forget app-side CoreBluetooth cache only. This does not erase the watch bond.
     func forgetSavedWatch() {
-        guard !isConnected else {
+        guard !isConnected && !isConnecting else {
             log("接続中は記憶した時計を消せません。先に切断してください")
             return
         }
         UserDefaults.standard.removeObject(forKey: Defaults.watchID)
         UserDefaults.standard.removeObject(forKey: Defaults.watchName)
         savedWatchName = nil
+        userDisconnected = true
         reconnectTask?.cancel()
         reconnectTask = nil
         log("アプリ内の時計情報を削除。iOSのペアリングは保持します")
@@ -295,6 +296,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             return
         }
         guard !isConnected && !isConnecting else { return }
+        userDisconnected = false
         guard let id = savedWatchID else {
             startScan()
             return
@@ -423,7 +425,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.10.0 起動")
+        log("AsteroidLink v1.0.0 RC1 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -440,7 +442,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             bluetoothState = "BluetoothがOFF"
             stopScan()
             resetConnection()
-            log("iPhoneのBluetoothをONにしてな")
+            connectionState = "Bluetooth OFF"
+            log("iPhoneのBluetoothをONにしてください")
         case .unauthorized:
             bluetoothState = "Bluetoothの使用が許可されていません"
             isScanning = false
@@ -461,6 +464,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     }
 
     func startScan() {
+        guard !isConnected && !isConnecting else { return }
         guard central.state == .poweredOn else {
             status = "Bluetoothが利用可能になるまで待ってな"
             return
@@ -505,6 +509,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     }
 
     func connect(to id: UUID) {
+        guard !isConnected && !isConnecting else { return }
         guard let peripheral = discoveredPeripherals[id] else {
             status = "もう一度スキャンしてな"
             return

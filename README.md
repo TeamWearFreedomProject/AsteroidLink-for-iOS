@@ -2,6 +2,13 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 1.0.0 RC1 — companion app usability
+
+- Four tabs: Watch (connection, live battery, time sync), Devices (scan, reconnect, cancel, forget app-side registration), NetBridge (current scoped relay), and Settings (ANCS, connection preferences, diagnostics, log export).
+- One shared Bluetooth manager across all tabs. Connection/scan actions are guarded while already connecting or connected; forgetting a watch only removes the app-side registration, not the iOS bond.
+- Existing v0.10 native r7 service remains compatible. No new watch-side install needed. NetBridge remains experimental, limited to four hosts, TCP 80/443, Wi-Fi, foreground-first; full routing and remote shell are not included.
+- Device verification on the new app is required before calling this a stable release. v0.10 dory verified automatic DNS setup/restoration, verified HTTPS to Entware and successful Entware opkg update. Entware package installation remains unverified.
+
 ## Version 0.10.0 — scoped automatic DNS and Entware access
 
 - Both iOS and native r7 add the exact Entware download hostname bin.entware.net to the existing public TCP 80/443 allowlist over Wi-Fi.
@@ -60,7 +67,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 - Watch-side reference BlueZ GATT + local SOCKS5 daemon in `Watch/asteroidlinkd.py` and read-only prerequisite checker.
 - See [docs/NETBRIDGE.md](docs/NETBRIDGE.md) for requirements, testing and security limitations.
 
-**Important:** This is NOT full Linux-wide internet yet. The original Python reference daemon requires unavailable Python dependencies on this dory image; use the native C daemon described above. It is designed for an initial foreground TCP proxy test. System-wide TUN/tun2socks, DNS, UDP and reliable background relay are deferred until prerequisites are verified.
+**Important:** This is NOT full Linux-wide internet yet. The original Python reference daemon requires unavailable Python dependencies on this dory image; use the native C daemon described above. It is designed for an initial foreground TCP proxy test. Managed TUN and scoped DNS are supported by the v0.10 native daemon; arbitrary destinations, UDP forwarding and reliable background relay are not supported.
 
 ## Version 0.2.1 — stability & diagnostics (experimental)
 
@@ -73,7 +80,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 
 **Verified on W100 with v0.2:** battery read, time sync and automatic reconnection succeeded. **v0.2.1 still needs real-device testing.**
 
-The **current development milestone** is experimental NetBridge v0.5. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
+The separate W100/Ember OS UI is outside this iOS companion app.
 
 ## Version 0.2 (experimental)
 
@@ -96,6 +103,14 @@ NetBridge/internet forwarding and remote shell are **not implemented** in v0.2.
 - Send local time to AsteroidOS's Time Service (`00005071-…` / `00005001-…`).
 
 This is **not** an official AsteroidOS app. v0.1 has been tested on a real iPhone with dory. ANCS notification delivery was verified on dory with v0.3; weather, music control, screenshot fetching, pairing assistance and reliable background sync are not implemented yet.
+
+## RC1 device acceptance checklist
+
+- Install the unsigned IPA using the existing signing workflow; retain native r7 v0.10 on the watch.
+- Scan, connect, cancel a pending connection, reconnect, and verify a changing battery level and time sync.
+- Verify an iOS notification reaches the watch and the UI reports ANCS authorization accurately.
+- Navigate all four tabs, share a diagnostic log, and verify manual disconnect and reconnect. Test forgetting app registration only when disconnected, if needed; it does not remove the OS bond.
+- Start and stop NetBridge, confirm HTTPS and DNS restoration, then verify disconnect cleanup. Keep the iPhone app foregrounded for sustained transfers.
 
 ## Build without a Mac
 

@@ -16,8 +16,8 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: AsteroidLink
-        CFBundleShortVersionString: "0.10.0"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "10"
         NSBluetoothAlwaysUsageDescription: "AsteroidOSの時計を検索・接続し、バッテリー残量と時刻を同期するためにBluetoothを使用します。"
         UIBackgroundModes:
           - bluetooth-central
