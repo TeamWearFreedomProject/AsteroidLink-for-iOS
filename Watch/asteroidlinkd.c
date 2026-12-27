@@ -35,6 +35,7 @@ static DBusConnection *bus;
 static char owner[128];
 static volatile sig_atomic_t quit;
 static bool subscribed, registered, managed;
+static unsigned notify_chunk=20;
 static char peer_path[96];
 static pid_t tun_pid=-1;
 static bool tun_stopping, tun_failed;
@@ -106,20 +107,29 @@ static uint8_t tun_state(void) {
 static bool peer_option(DBusMessageIter *options) {
     if(dbus_message_iter_get_arg_type(options)!=DBUS_TYPE_ARRAY) return false;
     DBusMessageIter ar; dbus_message_iter_recurse(options,&ar);
+    bool matched=false; dbus_uint16_t mtu=0;
     while(dbus_message_iter_get_arg_type(&ar)==DBUS_TYPE_DICT_ENTRY) {
         DBusMessageIter entry,var; dbus_message_iter_recurse(&ar,&entry);
         if(dbus_message_iter_get_arg_type(&entry)!=DBUS_TYPE_STRING) return false;
         const char *key=NULL; dbus_message_iter_get_basic(&entry,&key);
         if(!dbus_message_iter_next(&entry)||dbus_message_iter_get_arg_type(&entry)!=DBUS_TYPE_VARIANT) return false;
+        dbus_message_iter_recurse(&entry,&var);
         if(key&&!strcmp(key,"device")) {
-            const char *path=NULL; dbus_message_iter_recurse(&entry,&var);
+            const char *path=NULL;
             if(dbus_message_iter_get_arg_type(&var)!=DBUS_TYPE_OBJECT_PATH) return false;
             dbus_message_iter_get_basic(&var,&path);
-            return path&&!strcmp(path,peer_path);
+            matched=path&&!strcmp(path,peer_path);
+        } else if(key&&!strcmp(key,"mtu")&&dbus_message_iter_get_arg_type(&var)==DBUS_TYPE_UINT16) {
+            dbus_message_iter_get_basic(&var,&mtu);
         }
         dbus_message_iter_next(&ar);
     }
-    return false;
+    if(matched && mtu>=23) {
+        unsigned size=(unsigned)mtu-3;
+        if(size>244) size=244;
+        if(size!=notify_chunk) { notify_chunk=size; printf("Managed ATT MTU=%u, notify chunk=%u bytes\n",(unsigned)mtu,notify_chunk); }
+    }
+    return matched;
 }
 static bool set_peer(const char *mac) {
     if(strlen(mac)!=17) return false;
@@ -147,6 +157,7 @@ static uint8_t input[4096], output[32768];
 static size_t inlen, outlen;
 static time_t deadline;
 static const char *allowed="example.com";
+static const char *const managed_hosts[]={"example.com","speed.cloudflare.com","release.asteroidos.org"};
 static unsigned long up, down;
 static void on_signal(int s) { (void)s; quit=1; }
 static void must(dbus_bool_t ok) { if (!ok) { fputs("D-Bus allocation failed\n", stderr); exit(1); } }
@@ -222,7 +233,8 @@ static void flush_tx(void) {
     struct timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now)!=0) return;
     if(now.tv_sec<next_tx.tv_sec || (now.tv_sec==next_tx.tv_sec&&now.tv_nsec<next_tx.tv_nsec)) return;
-    size_t n=txlen>20?20:txlen;
+    size_t cap=managed?notify_chunk:20;
+    size_t n=txlen>cap?cap:txlen;
     signal_value(tx,(int)n);
     memmove(tx,tx+n,txlen-n); txlen-=n;
     next_tx=now;
@@ -298,11 +310,21 @@ static void open_destination(const char *host,unsigned port) {
     phase=WAIT_OPEN; deadline=time(NULL)+30;
     if(!frame(1,payload,hn+2)) { puts("OPEN queue unavailable"); reply_open(1); }
 }
-/* Accept only the configured hostname, with an optional explicit port. */
-static bool authority_allowed(const char *a,unsigned port,bool require_port) {
-    char expected[260]; int n=snprintf(expected,sizeof(expected),"%s:%u",allowed,port);
-    if(n<0||(size_t)n>=sizeof(expected)) return false;
-    return !strcasecmp(a,expected)||(!require_port&&!strcasecmp(a,allowed));
+/* Only these exact destinations may be opened, not arbitrary IP addresses. */
+static bool host_allowed(const char *host) {
+    if(!managed) return !strcasecmp(host,allowed);
+    for(size_t i=0;i<sizeof(managed_hosts)/sizeof(managed_hosts[0]);i++) if(!strcasecmp(host,managed_hosts[i])) return true;
+    return false;
+}
+static const char *authority_host(const char *a,unsigned port,bool require_port) {
+    size_t count=managed?sizeof(managed_hosts)/sizeof(managed_hosts[0]):1;
+    for(size_t i=0;i<count;i++) {
+        const char *host=managed?managed_hosts[i]:allowed;
+        char expected[260]; int n=snprintf(expected,sizeof(expected),"%s:%u",host,port);
+        if(n<0||(size_t)n>=sizeof(expected)) continue;
+        if(!strcasecmp(a,expected)||(!require_port&&!strcasecmp(a,host))) return host;
+    }
+    return NULL;
 }
 static void parse_http(void) {
     size_t end=0;
@@ -315,8 +337,9 @@ static void parse_http(void) {
     if(sscanf(line,"%7s %2047s %15s %c",method,target,version,&extra)!=3 ||
        (strcmp(version,"HTTP/1.1")&&strcmp(version,"HTTP/1.0"))) { reply_http(400); return; }
     if(!strcmp(method,"CONNECT")) {
-        if(!authority_allowed(target,443,true)||!subscribed) { reply_http(403); return; }
-        protocol=HTTP_CONNECT; consume(end); open_destination(allowed,443); return;
+        const char *dest=authority_host(target,443,true);
+        if(!dest||!subscribed) { reply_http(403); return; }
+        protocol=HTTP_CONNECT; consume(end); open_destination(dest,443); return;
     }
     if(strcmp(method,"GET")&&strcmp(method,"HEAD")) { reply_http(403); return; }
     if(strncasecmp(target,"http://",7)||!subscribed) { reply_http(403); return; }
@@ -325,15 +348,16 @@ static void parse_http(void) {
     size_t hn=path?(size_t)(path-host):strlen(host);
     if(!hn||hn>=260) { reply_http(400); return; }
     char auth[260]; memcpy(auth,host,hn); auth[hn]=0;
-    if(!authority_allowed(auth,80,false)) { reply_http(403); return; }
+    const char *dest=authority_host(auth,80,false);
+    if(!dest) { reply_http(403); return; }
     if(path&&strchr(path,'#')) { reply_http(400); return; }
     if(inlen!=end) { reply_http(400); return; } /* no pipelining or request body */
     /* Intentionally do not forward original headers, credentials, cookies or bodies. */
     const char *uri=path?path:"/";
     int n=snprintf((char*)input,sizeof(input),"%s %s%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                   method,*uri=='?'?"/":"",uri,allowed);
+                   method,*uri=='?'?"/":"",uri,dest);
     if(n<0||(size_t)n>=sizeof(input)) { reply_http(400); return; }
-    inlen=(size_t)n; protocol=HTTP_FETCH; open_destination(allowed,80);
+    inlen=(size_t)n; protocol=HTTP_FETCH; open_destination(dest,80);
 }
 static void parse_client(void) {
     if(phase==HTTP_HEADERS) { parse_http(); return; }
@@ -357,7 +381,7 @@ static void parse_client(void) {
         char host[251];
         memcpy(host,input+5,hn); host[hn]=0;
         unsigned port=((unsigned)input[5+hn]<<8)|input[6+hn];
-        if(strlen(host)!=hn||!valid_host(host)||strcasecmp(host,allowed)||(port!=80&&port!=443)||!subscribed) {
+        if(strlen(host)!=hn||!valid_host(host)||!host_allowed(host)||(port!=80&&port!=443)||!subscribed) {
             puts("SOCKS request denied (hostname/port allowlist or BLE not ready)"); reply_socks(2); return;
         }
         consume(n); open_destination(host,port);
@@ -433,10 +457,10 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
             r=dbus_message_new_error(m,DBUS_ERROR_INVALID_ARGS,"Unknown interface");
         else { r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i); open_c(&i,DBUS_TYPE_ARRAY,"{sv}",&a); properties(&a,path); close_c(&i,&a); }
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StartNotify")) {
-        subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
+        notify_chunk=20; subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
-        subscribed=false; if(managed) stop_tun(); end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
+        notify_chunk=20; subscribed=false; if(managed) stop_tun(); end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(ctrl&&dbus_message_is_method_call(m,GI,"ReadValue")) {
         if(!dbus_message_has_signature(m,"a{sv}")||!dbus_message_iter_init(m,&i)||!peer_option(&i)) goto unauthorized;
@@ -500,8 +524,8 @@ int main(int argc,char **argv) {
     if(!pending) return 1;
     listener=make_listener(1080); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
     http_listener=make_listener(8080); if(http_listener<0) { perror("HTTP bind 127.0.0.1:8080"); close(listener); return 1; }
-    printf("Native NetBridge r5 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
-    if(managed) printf("Auto NetBridge: enrolled peer %s; waiting for iPhone ON\n",peer_path);
+    printf("Native NetBridge r6 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
+    if(managed) printf("Auto NetBridge: enrolled peer %s; allow=example.com,speed.cloudflare.com,release.asteroidos.org; waiting for iPhone ON\n",peer_path);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);

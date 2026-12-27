@@ -7,6 +7,7 @@ on:
       - 'Watch/asteroidlink-tuncheck.c'
       - 'Watch/auto/**'
       - 'Watch/netbridge-tun-test.yml'
+      - 'Watch/netbridge-speed.sh'
       - '.github/workflows/build-watch-probe.yml'
   workflow_dispatch:
 permissions:
@@ -38,12 +39,13 @@ jobs:
         run: |
           sh -n Watch/auto/install-auto.sh
           sh -n Watch/auto/tun-session.sh
-          cp Watch/auto/install-auto.sh Watch/auto/tun-session.sh Watch/auto/asteroidlink-auto.service Watch/netbridge-tun-test.yml dist-watch/
+          sh -n Watch/netbridge-speed.sh
+          cp Watch/auto/install-auto.sh Watch/auto/tun-session.sh Watch/auto/asteroidlink-auto.service Watch/netbridge-tun-test.yml Watch/netbridge-speed.sh dist-watch/
           cd dist-watch
-          sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck install-auto.sh tun-session.sh asteroidlink-auto.service netbridge-tun-test.yml > SHA256SUMS
+          sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck install-auto.sh tun-session.sh asteroidlink-auto.service netbridge-tun-test.yml netbridge-speed.sh > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: AsteroidLink-W100-native-v0.8
+          name: AsteroidLink-W100-native-v0.9
           path: dist-watch/
           if-no-files-found: error
           retention-days: 7

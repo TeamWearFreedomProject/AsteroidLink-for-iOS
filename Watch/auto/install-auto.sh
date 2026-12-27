@@ -60,5 +60,5 @@ chmod 644 "$UNIT"
 systemctl daemon-reload
 systemctl enable --now "$NAME"
 trap - EXIT
-echo "Installed. Reconnect the enrolled iPhone; TUN remains OFF until v0.8 enables it."
+echo "Installed. Reconnect the enrolled iPhone; TUN remains OFF until a compatible app enables it."
 echo "Logs: journalctl -u $NAME -f"

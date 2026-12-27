@@ -2,6 +2,13 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.9 — measured relay and scoped package-host access (experimental)
+
+- Managed watch r6 and iOS v0.9 permit exactly example.com, speed.cloudflare.com and release.asteroidos.org on TCP 80/443 over Wi-Fi. The iPhone resolves an approved hostname, rejects special-use IPv4 addresses and pins the chosen numeric address for TCP. No arbitrary network destinations.
+- Downstream TCP reads await BLE write acknowledgement, limiting the queue buildup for larger responses; payload size adapts to the negotiated write size. Managed watch notifications adapt to the enrolled peer's reported ATT MTU (20-byte fallback, 20ms pacing).
+- New bounded, certificate-verified speed test (8/32/64 KiB; full response check). v0.8 start/stop and disconnected cleanup confirmed on W100. v0.9 host allowlist and speed script mock tests passed; device performance/builds pending.
+- Global DNS/default routes and concurrent streams are still deferred pending the watch's actual resolver/package configuration. See [docs/NETBRIDGE-SPEED.md](docs/NETBRIDGE-SPEED.md).
+
 ## Version 0.8 — Auto NetBridge (isolated experimental mode)
 
 - Native r5 systemd service starts at boot, with TUN off until the enrolled paired iPhone sends an explicit encrypted GATT control command. App v0.8 renews a 35-second lease every 10 seconds; OFF, notification unsubscribe or expiry shuts down the isolated TUN. Optional app auto-start on reconnection (off by default).

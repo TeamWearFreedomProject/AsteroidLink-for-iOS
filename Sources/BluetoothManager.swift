@@ -74,7 +74,9 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private var watchWriteCharacteristic: CBCharacteristic?
     private var netBridgeDecoder = BridgeFrameDecoder()
     private let netBridgeProxy = NetBridgeProxy()
-    private var writeQueue: [Data] = []
+    private struct QueuedBridgeWrite { let data: Data; let done: (() -> Void)? }
+    private var writeQueue: [QueuedBridgeWrite] = []
+    private var writeCompletion: (() -> Void)?
     private var writeQueueBytes = 0
     private var writeInFlight = false
 
@@ -119,6 +121,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         pendingControl = nil
         controlInFlight = false
         watchControlCharacteristic = nil
+        writeInFlight = false
+        writeCompletion = nil
         autoTunnelAvailable = false
         autoTunnelStatus = "自動制御未検出"
     }
@@ -142,8 +146,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         bridgeUploadedBytes = 0
         bridgeDownloadedBytes = 0
         netBridgeDecoder.reset()
-        netBridgeProxy.onSend = { [weak self] frame in
-            self?.sendBridgeFrame(frame)
+        netBridgeProxy.onSend = { [weak self] frame, completion in
+            self?.sendBridgeFrame(frame, completion: completion)
         }
         netBridgeProxy.onStatus = { [weak self] message in
             self?.netBridgeStatus = message
@@ -153,7 +157,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             self?.bridgeUploadedBytes += uploaded
             self?.bridgeDownloadedBytes += downloaded
         }
-        netBridgeProxy.start()
+        let chunk = connectedPeripheral.flatMap { peripheral in watchWriteCharacteristic.map { bridgeChunkSize(peripheral, characteristic: $0) } } ?? 20
+        netBridgeProxy.start(maxPayload: min(512, chunk * (chunk >= 100 ? 2 : 8) - 5))
         startLease()
         if let peripheral = connectedPeripheral, let characteristic = watchWriteCharacteristic {
             log("NetBridge有効化（Wi-Fiのみ・TCP 80/443）/ BLE書き込み最大 \(bridgeChunkSize(peripheral, characteristic: characteristic)) bytes")
@@ -175,7 +180,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         netBridgeDecoder.reset()
         writeQueue.removeAll()
         writeQueueBytes = 0
-        writeInFlight = false
+        writeCompletion = nil
+        if connectedPeripheral?.state != .connected { writeInFlight = false }
     }
 
     private func bridgeChunkSize(_ peripheral: CBPeripheral, characteristic: CBCharacteristic) -> Int {
@@ -186,7 +192,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                                    peripheral.maximumWriteValueLength(for: .withoutResponse))))
     }
 
-    private func sendBridgeFrame(_ frame: BridgeFrame) {
+    private func sendBridgeFrame(_ frame: BridgeFrame, completion: (() -> Void)? = nil) {
         guard netBridgeEnabled, let data = frame.encode(),
               let characteristic = watchWriteCharacteristic,
               let peripheral = connectedPeripheral else { return }
@@ -197,7 +203,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         for start in stride(from: 0, to: data.count, by: chunkSize) {
             let end = min(data.count, start + chunkSize)
-            writeQueue.append(Data(data[start..<end]))
+            writeQueue.append(QueuedBridgeWrite(data: Data(data[start..<end]), done: end == data.count ? completion : nil))
             writeQueueBytes += end - start
         }
         if characteristic.properties.contains(.write) { flushBridgeWrites() }
@@ -208,9 +214,10 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
               !writeQueue.isEmpty, let peripheral = connectedPeripheral,
               let characteristic = watchWriteCharacteristic else { return }
         let chunk = writeQueue.removeFirst()
-        writeQueueBytes -= chunk.count
+        writeQueueBytes -= chunk.data.count
         writeInFlight = true
-        peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+        writeCompletion = chunk.done
+        peripheral.writeValue(chunk.data, for: characteristic, type: .withResponse)
     }
 
     /// Forget app-side CoreBluetooth cache only. This does not erase the watch bond.
@@ -416,7 +423,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.8 起動")
+        log("AsteroidLink v0.9 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -801,10 +808,14 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             return
         }
         if characteristic.uuid == watchWriteUUID || characteristic.uuid == watchWideWriteUUID {
+            guard characteristic === watchWriteCharacteristic, writeInFlight else { return }
             writeInFlight = false
+            let completion = writeCompletion
+            writeCompletion = nil
             if let error {
                 stopNetBridge("BLE書き込み失敗: \(describe(error))")
             } else {
+                completion?()
                 flushBridgeWrites()
             }
             return
