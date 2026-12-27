@@ -33,6 +33,9 @@ static bool subscribed, registered;
 static uint16_t sid=0;
 static uint8_t rx[1024];
 static size_t used;
+static uint8_t tx[8192];
+static size_t txlen;
+static struct timespec next_tx;
 static int listener=-1, client=-1;
 enum phase { GREETING, REQUEST, WAIT_OPEN, RELAY, DRAIN };
 static enum phase phase;
@@ -90,20 +93,34 @@ static void signal_value(const uint8_t *data,int n) {
     } else prop_b(&a,"Notifying",subscribed);
     close_c(&i,&a); open_c(&i,DBUS_TYPE_ARRAY,"s",&empty); close_c(&i,&empty); send_msg(m);
 }
-static void frame(uint8_t kind,const uint8_t *data,size_t n) {
-    if(!subscribed || n>512) return;
-    uint8_t buf[517]; size_t body=n+3;
+static bool frame(uint8_t kind,const uint8_t *data,size_t n) {
+    if(!subscribed || n>512 || n+5>sizeof(tx)-txlen) return false;
+    size_t body=n+3;
+    uint8_t *buf=tx+txlen;
     buf[0]=(uint8_t)(body>>8); buf[1]=(uint8_t)body; buf[2]=kind; buf[3]=(uint8_t)(sid>>8); buf[4]=(uint8_t)sid;
     if(n) memcpy(buf+5,data,n);
-    for(size_t off=0;off<n+5;off+=20) {
-        size_t left=n+5-off; signal_value(buf+off,(int)(left>20?20:left));
-        dbus_connection_flush(bus);
-        struct timespec delay={0,20000000}; nanosleep(&delay,NULL);
-    }
+    txlen+=n+5;
+    printf("BLE TX frame kind=%u stream=%u payload=%zu queued=%zu\n",(unsigned)kind,(unsigned)sid,n,txlen);
+    return true;
+}
+static void flush_tx(void) {
+    if(!subscribed || !txlen) return;
+    struct timespec now;
+    if(clock_gettime(CLOCK_MONOTONIC,&now)!=0) return;
+    if(now.tv_sec<next_tx.tv_sec || (now.tv_sec==next_tx.tv_sec&&now.tv_nsec<next_tx.tv_nsec)) return;
+    size_t n=txlen>20?20:txlen;
+    signal_value(tx,(int)n);
+    memmove(tx,tx+n,txlen-n); txlen-=n;
+    next_tx=now;
+    next_tx.tv_nsec+=20000000L;
+    if(next_tx.tv_nsec>=1000000000L) { next_tx.tv_nsec-=1000000000L; next_tx.tv_sec++; }
 }
 static void end_client(bool inform) {
     if(client<0) return;
-    if(inform && (phase==WAIT_OPEN || phase==RELAY)) frame(4,NULL,0);
+    if(inform && (phase==WAIT_OPEN || phase==RELAY)) {
+        puts("Local end: enqueue TCP CLOSE");
+        if(!frame(4,NULL,0)) { puts("Cannot queue CLOSE"); txlen=0; }
+    } else txlen=0;
     close(client); client=-1;
     printf("SOCKS session ended: up=%lu down=%lu bytes\n",up,down);
     inlen=outlen=0; phase=GREETING;
@@ -118,14 +135,17 @@ static void reply_socks(uint8_t result) {
     if(queue_bytes(r,sizeof(r)) && result) { phase=DRAIN; deadline=time(NULL)+5; }
 }
 static void inbound(uint8_t kind,unsigned stream,const uint8_t *p,size_t n) {
-    if(client<0 || stream!=sid) return;
+    printf("BLE RX frame kind=%u stream=%u payload=%zu\n",(unsigned)kind,stream,n);
+    if(client<0 || stream!=sid) { puts("Ignoring stale stream frame"); return; }
     if(kind==2 && phase==WAIT_OPEN) {
         puts("OPEN_OK: iPhone TCP connected"); phase=RELAY; deadline=time(NULL)+90; reply_socks(0);
     } else if(kind==3 && phase==RELAY) {
         if(queue_bytes(p,n)) { down+=(unsigned long)n; deadline=time(NULL)+90; }
     } else if(kind==4 && phase==WAIT_OPEN) {
+        puts("Remote TCP CLOSE before OPEN_OK");
         reply_socks(5);
     } else if(kind==4 && phase==RELAY) {
+        puts("Remote TCP CLOSE: draining local output");
         phase=DRAIN; deadline=time(NULL)+5;
     } else if(kind==5 && phase==WAIT_OPEN) {
         puts("OPEN_FAIL from iPhone"); reply_socks(5);
@@ -169,11 +189,12 @@ static void parse_client(void) {
         memcpy(payload+2,host,hn); consume(n);
         if(++sid==0) ++sid;
         printf("Opening %s:%u through iPhone (stream %u)\n",host,port,(unsigned)sid);
-        phase=WAIT_OPEN; deadline=time(NULL)+30; frame(1,payload,hn+2);
+        phase=WAIT_OPEN; deadline=time(NULL)+30; if(!frame(1,payload,hn+2)) { puts("OPEN queue unavailable"); reply_socks(1); }
     }
-    if(phase==RELAY && inlen) {
+    if(phase==RELAY && inlen && txlen<4096) {
         size_t n=inlen>384?384:inlen;
-        frame(3,input,n); consume(n); up+=(unsigned long)n; deadline=time(NULL)+90;
+        if(!frame(3,input,n)) { puts("DATA queue unavailable"); end_client(true); return; }
+        consume(n); up+=(unsigned long)n; deadline=time(NULL)+90;
     }
 }
 static int make_listener(void) {
@@ -185,7 +206,7 @@ static int make_listener(void) {
     return fd;
 }
 static void pump_client(void) {
-    if(client<0 && registered && subscribed) {
+    if(client<0 && registered && subscribed && !txlen) {
         int fd=accept(listener,NULL,NULL);
         if(fd>=0) {
             if(fcntl(fd,F_SETFL,O_NONBLOCK)<0||fcntl(fd,F_SETFD,FD_CLOEXEC)<0) { close(fd); return; }
@@ -198,14 +219,14 @@ static void pump_client(void) {
     if(outlen) {
         ssize_t n=send(client,output,outlen,MSG_NOSIGNAL);
         if(n>0) { memmove(output,output+n,outlen-(size_t)n); outlen-=(size_t)n; }
-        else if(n==0 || (errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)) { end_client(true); return; }
+        else if(n==0 || (errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)) { puts("Local socket write failed"); end_client(true); return; }
     }
     if(phase==DRAIN) { if(!outlen) end_client(false); return; }
-    if(phase!=WAIT_OPEN && inlen<sizeof(input)) {
+    if(phase!=WAIT_OPEN && inlen<sizeof(input) && txlen<4096) {
         ssize_t n=recv(client,input+inlen,sizeof(input)-inlen,0);
         if(n>0) inlen+=(size_t)n;
-        else if(n==0) { end_client(true); return; }
-        else if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR) { end_client(true); return; }
+        else if(n==0) { if(!inlen) { puts("Local client EOF"); end_client(true); return; } }
+        else if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR) { perror("Local socket read"); end_client(true); return; }
     }
     parse_client();
 }
@@ -214,7 +235,7 @@ static bool feed(const uint8_t *p,size_t n) {
     memcpy(rx+used,p,n); used+=n;
     while(used>=2) {
         size_t body=((size_t)rx[0]<<8)|rx[1];
-        if(body<3||body>515) { used=0; return false; }
+        if(body<3||body>515) { printf("Invalid BLE frame length %zu\n",body); used=0; return false; }
         if(used<body+2) break;
         uint8_t chunk[517]; memcpy(chunk,rx,body+2);
         memmove(rx,rx+body+2,used-body-2); used-=body+2;
@@ -242,7 +263,7 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
         subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
-        subscribed=false; end_client(false); used=0; puts("GATT notifications stopped");
+        subscribed=false; end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(wrt&&dbus_message_is_method_call(m,GI,"WriteValue")) {
         const uint8_t *p=NULL; int n=0;
@@ -280,7 +301,7 @@ int main(int argc,char **argv) {
     DBusPendingCall *pending=NULL; must(dbus_connection_send_with_reply(bus,m,&pending,15000)); dbus_message_unref(m);
     if(!pending) return 1;
     listener=make_listener(); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
-    printf("Native NetBridge SOCKS5 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
+    printf("Native NetBridge SOCKS5 r2 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);
@@ -292,6 +313,7 @@ int main(int argc,char **argv) {
             dbus_message_unref(reply); registered=true; puts("GATT registered. Reconnect the iPhone to discover the service.");
         }
         pump_client();
+        flush_tx();
     }
     end_client(true);
     if(listener>=0) close(listener);
