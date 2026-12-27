@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-time opt-in installer; run from the unpacked v0.10 native artifact.
+# One-time opt-in installer; run from the unpacked v1.0 RC2 native artifact.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BASE=/opt/asteroidlink-auto
@@ -8,6 +8,21 @@ NAME=asteroidlink-auto.service
 fail() { echo "Auto NetBridge installer: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "root required"
 command -v systemctl >/dev/null || fail "systemd required"
+if [ "${1:-}" = --enable-terminal ] && [ "$#" = 1 ]; then
+    [ -f "$UNIT" ] && [ -d "$BASE" ] && [ ! -L "$BASE" ] || fail "managed service required"
+    [ "$(stat -c %u "$BASE")" = 0 ] && [ "$(stat -c %a "$BASE")" = 700 ] || fail "unsafe service directory"
+    umask 077
+    tmp=$(mktemp "$BASE/.terminal.XXXXXX")
+    chmod 600 "$tmp"
+    mv -Tf "$tmp" "$BASE/terminal-enabled"
+    echo "Terminal enabled for enrolled iPhone (ceres only)"
+    exit 0
+fi
+if [ "${1:-}" = --disable-terminal ] && [ "$#" = 1 ]; then
+    rm -f "$BASE/terminal-enabled"
+    echo "Terminal disabled; active shell will close"
+    exit 0
+fi
 if [ "${1:-}" = --uninstall ] && [ "$#" = 1 ]; then
     if [ -f "$UNIT" ]; then
         systemctl disable --now "$NAME" || fail "service could not be stopped; files retained"
@@ -16,7 +31,7 @@ if [ "${1:-}" = --uninstall ] && [ "$#" = 1 ]; then
         systemctl daemon-reload
     fi
     if [ -x "$BASE/dns-control.sh" ]; then "$BASE/dns-control.sh" restore || fail "resolver restore failed; files retained"; fi
-    rm -f "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/peer.conf"
+    rm -f "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/terminal-enabled" "$BASE/peer.conf"
     if [ -d "$BASE" ]; then rmdir "$BASE" || fail "directory not empty; retained"; fi
     echo "Auto NetBridge removed"
     exit 0
@@ -49,7 +64,7 @@ rollback() {
     trap - EXIT
     systemctl disable --now "$NAME" >/dev/null 2>&1 || :
     if [ -x "$BASE/dns-control.sh" ]; then "$BASE/dns-control.sh" restore || fail "rollback DNS restore failed; files retained"; fi
-    rm -f "$UNIT" "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/peer.conf"
+    rm -f "$UNIT" "$BASE/asteroidlinkd" "$BASE/al-tun" "$BASE/al-tun.yml" "$BASE/tun-session.sh" "$BASE/dns-control.sh" "$BASE/terminal-enabled" "$BASE/peer.conf"
     rmdir "$BASE" 2>/dev/null || :
     systemctl daemon-reload >/dev/null 2>&1 || :
 }

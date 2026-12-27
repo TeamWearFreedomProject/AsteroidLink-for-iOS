@@ -1,5 +1,6 @@
 /* Native NetBridge SOCKS5 + HTTP/HTTPS proxy (one client, explicit hostname allowlist).
  * Loopback only. Optional managed mode delegates isolated test routes to a fixed script. */
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <dbus/dbus.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #define WRT SVC "/char1"
 #define WIDE SVC "/char2"
 #define CTRL SVC "/char3"
+#define TERM_CHAR SVC "/char4"
 #define TUN_READY "/run/asteroidlink/tun-ready"
 #define GI "org.bluez.GattCharacteristic1"
 #define SI "org.bluez.GattService1"
@@ -45,6 +47,7 @@ static time_t monotonic_sec(void) {
     struct timespec t;
     return clock_gettime(CLOCK_MONOTONIC,&t)==0?t.tv_sec:0;
 }
+#include "terminal-session.h"
 static void stop_tun(void) {
     lease_until=0;
     end_client(true);
@@ -131,6 +134,22 @@ static bool peer_option(DBusMessageIter *options) {
     }
     return matched;
 }
+static bool zero_offset(DBusMessageIter *options) {
+    DBusMessageIter ar; dbus_message_iter_recurse(options,&ar);
+    while(dbus_message_iter_get_arg_type(&ar)==DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter e,v; dbus_message_iter_recurse(&ar,&e);
+        const char *key=NULL; dbus_message_iter_get_basic(&e,&key);
+        if(key&&!strcmp(key,"offset")) {
+            if(!dbus_message_iter_next(&e)||dbus_message_iter_get_arg_type(&e)!=DBUS_TYPE_VARIANT) return false;
+            dbus_message_iter_recurse(&e,&v);
+            if(dbus_message_iter_get_arg_type(&v)!=DBUS_TYPE_UINT16) return false;
+            dbus_uint16_t offset=0; dbus_message_iter_get_basic(&v,&offset);
+            if(offset) return false;
+        }
+        dbus_message_iter_next(&ar);
+    }
+    return true;
+}
 static bool set_peer(const char *mac) {
     if(strlen(mac)!=17) return false;
     char normalized[18];
@@ -189,8 +208,8 @@ static void control_flags(DBusMessageIter *a) {
 }
 static void properties(DBusMessageIter *a,const char *path) {
     if (!strcmp(path,SVC)) { prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "1"); prop_b(a,"Primary",TRUE); }
-    else if(!strcmp(path,CTRL)) {
-        prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "5");
+    else if(!strcmp(path,CTRL)||!strcmp(path,TERM_CHAR)) {
+        prop_s(a,"UUID",DBUS_TYPE_STRING,!strcmp(path,TERM_CHAR)?UUID "6":UUID "5");
         prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC); control_flags(a); prop_b(a,"Notifying",FALSE);
     } else {
         bool notify=!strcmp(path,NTF);
@@ -446,12 +465,12 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
     const char *sender=dbus_message_get_sender(m);
     if(!sender||strcmp(sender,owner)) { send_msg(dbus_message_new_error(m,DBUS_ERROR_ACCESS_DENIED,"Only BlueZ")); return DBUS_HANDLER_RESULT_HANDLED; }
     const char *path=dbus_message_get_path(m);
-    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE), ctrl=managed&&path&&!strcmp(path,CTRL);
+    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE), ctrl=managed&&path&&!strcmp(path,CTRL), term=managed&&path&&!strcmp(path,TERM_CHAR);
     DBusMessage *r=NULL; DBusMessageIter i,a;
     if(path&&!strcmp(path,ROOT)&&dbus_message_is_method_call(m,OI,"GetManagedObjects")) {
         r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
-        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); if(managed) object(&a,CTRL,GI); close_c(&i,&a);
-    } else if((svc||ntf||wrt||wide||ctrl)&&dbus_message_is_method_call(m,PI,"GetAll")) {
+        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); if(managed) { object(&a,CTRL,GI); object(&a,TERM_CHAR,GI); } close_c(&i,&a);
+    } else if((svc||ntf||wrt||wide||ctrl||term)&&dbus_message_is_method_call(m,PI,"GetAll")) {
         const char *iface=NULL;
         if(!dbus_message_get_args(m,NULL,DBUS_TYPE_STRING,&iface,DBUS_TYPE_INVALID)||strcmp(iface,svc?SI:GI))
             r=dbus_message_new_error(m,DBUS_ERROR_INVALID_ARGS,"Unknown interface");
@@ -460,8 +479,29 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
         notify_chunk=20; subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
-        notify_chunk=20; subscribed=false; if(managed) stop_tun(); end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
+        notify_chunk=20; subscribed=false; if(managed) { stop_tun(); terminal_stop(); } end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
+    } else if(term&&dbus_message_is_method_call(m,GI,"ReadValue")) {
+        if(!dbus_message_has_signature(m,"a{sv}")||!dbus_message_iter_init(m,&i)||!peer_option(&i)) goto unauthorized;
+        if(!zero_offset(&i)) goto invalid;
+        uint8_t buf[180]; size_t cap=notify_chunk<sizeof(buf)?notify_chunk:sizeof(buf);
+        const uint8_t *p=buf; int n=(int)terminal_read(buf,cap);
+        r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
+        open_c(&i,DBUS_TYPE_ARRAY,"y",&a); must(dbus_message_iter_append_fixed_array(&a,DBUS_TYPE_BYTE,&p,n)); close_c(&i,&a);
+    } else if(term&&dbus_message_is_method_call(m,GI,"WriteValue")) {
+        const uint8_t *p=NULL; int n=0;
+        if(!dbus_message_has_signature(m,"aya{sv}")||!dbus_message_iter_init(m,&i)) goto invalid;
+        dbus_message_iter_recurse(&i,&a); dbus_message_iter_get_fixed_array(&a,&p,&n);
+        if(!dbus_message_iter_next(&i)||!peer_option(&i)) goto unauthorized;
+        if(!zero_offset(&i)||n<1||n>244) goto invalid;
+        if(p[0]==0&&n==1) { terminal_stop(); term_failed=false; }
+        else if(p[0]==1&&n==1) {
+            if(!terminal_allowed()) goto unauthorized;
+            if(!terminal_start()) { term_failed=true; send_msg(dbus_message_new_error(m,"org.bluez.Error.Failed","Terminal unavailable or already active")); return DBUS_HANDLER_RESULT_HANDLED; }
+        } else if(p[0]==2&&n>1) {
+            if(!terminal_allowed()||!terminal_write(p+1,(size_t)n-1)) goto invalid;
+        } else goto invalid;
+        r=dbus_message_new_method_return(m);
     } else if(ctrl&&dbus_message_is_method_call(m,GI,"ReadValue")) {
         if(!dbus_message_has_signature(m,"a{sv}")||!dbus_message_iter_init(m,&i)||!peer_option(&i)) goto unauthorized;
         uint8_t state=tun_state(); const uint8_t *p=&state;
@@ -524,7 +564,7 @@ int main(int argc,char **argv) {
     if(!pending) return 1;
     listener=make_listener(1080); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
     http_listener=make_listener(8080); if(http_listener<0) { perror("HTTP bind 127.0.0.1:8080"); close(listener); return 1; }
-    printf("Native NetBridge r7 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
+    printf("Native NetBridge r8 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
     if(managed) printf("Auto NetBridge: enrolled peer %s; allow=example.com,speed.cloudflare.com,release.asteroidos.org,bin.entware.net; waiting for iPhone ON\n",peer_path);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
@@ -537,10 +577,13 @@ int main(int argc,char **argv) {
             dbus_message_unref(reply); registered=true; puts("GATT registered. Reconnect the iPhone to discover the service.");
         }
         service_tun();
+        if(managed) terminal_tick();
         pump_client();
         flush_tx();
     }
     if(managed) {
+        terminal_stop();
+        if(term_pid>0) { while(waitpid(term_pid,NULL,0)<0&&errno==EINTR) {} }
         stop_tun();
         if(tun_pid>0) { while(waitpid(tun_pid,NULL,0)<0 && errno==EINTR) {} }
         (void)unlink(TUN_READY);

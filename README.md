@@ -2,6 +2,13 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 1.0.0 RC2 — opt-in BLE shell (experimental)
+
+- New Terminal tab, line-oriented PTY backed shell as dory's non-root ceres user. No inherited root privileges; no_new_privs prevents privilege escalation through setuid executables.
+- Managed native r8 adds an encrypted GATT read/write characteristic with exact enrolled peer validation. Shell output is returned only to that peer's read requests, never broadcast as notifications. No network listener, no automatic start, no command transcript in diagnostic logs.
+- Local root must explicitly enable the terminal; default disabled. Active session expires after 20 seconds without reads, or stops on explicit close, disconnect/notification unsubscribe, local disable or daemon exit. Process group cleanup is not a full sandbox.
+- Requires RC2 IPA and native r8. NetBridge's v0.10 behavior is unchanged. No full-screen VT emulator or root access. Real-device verification is pending. See [docs/TERMINAL.md](docs/TERMINAL.md).
+
 ## Version 1.0.0 RC1 — companion app usability
 
 - Four tabs: Watch (connection, live battery, time sync), Devices (scan, reconnect, cancel, forget app-side registration), NetBridge (current scoped relay), and Settings (ANCS, connection preferences, diagnostics, log export).

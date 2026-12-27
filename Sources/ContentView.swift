@@ -5,7 +5,7 @@ struct ContentView: View {
     @State private var selectedTab: Page = .watch
     @State private var confirmForget = false
 
-    private enum Page: Hashable { case watch, devices, network, settings }
+    private enum Page: Hashable { case watch, devices, network, terminal, settings }
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
@@ -36,6 +36,14 @@ struct ContentView: View {
             }
             .tabItem { Label("ネット共有", systemImage: "network") }
             .tag(Page.network)
+
+            NavigationStack {
+                TerminalView(bluetooth: bluetooth)
+                    .navigationTitle("ターミナル")
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+            .tabItem { Label("ターミナル", systemImage: "terminal") }
+            .tag(Page.terminal)
 
             page("設定") {
                 settingsPanel
@@ -274,7 +282,7 @@ struct ContentView: View {
     private var aboutPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("AsteroidLink", systemImage: "info.circle").font(.headline)
-            Text("バージョン \(version) · リリース候補").font(.subheadline)
+            Text("バージョン \(version) · RC2").font(.subheadline)
             Text("TeamWearFreedomProject").font(.caption).foregroundStyle(.secondary)
             if let projectURL = URL(string: "https://github.com/TeamWearFreedomProject/AsteroidLink-for-iOS") {
                 Link("GitHubリポジトリ", destination: projectURL).font(.subheadline)

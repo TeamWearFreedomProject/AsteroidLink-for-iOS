@@ -48,6 +48,175 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var bridgeUploadedBytes = 0
     @Published private(set) var bridgeDownloadedBytes = 0
 
+    @Published private(set) var terminalAvailable = false
+    @Published private(set) var terminalActive = false
+    @Published private(set) var terminalStarting = false
+    @Published private(set) var terminalStatus = "時計側ターミナル未検出"
+    @Published private(set) var terminalOutput = ""
+    private let terminalUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290006")
+    private var terminalCharacteristic: CBCharacteristic?
+    private var terminalTimer: Timer?
+    private var terminalWanted = false
+    private var terminalReadAt: Date?
+    private var terminalWriteAt: Date?
+    private var terminalClosePending = false
+    private var terminalInputQueue: [Data] = []
+    private var terminalBytes = Data()
+
+    func startTerminal() {
+        guard isConnected, terminalAvailable, terminalWriteAt == nil,
+              terminalReadAt == nil, !terminalWanted else { return }
+        clearTerminalOutput()
+        terminalWanted = true
+        terminalStarting = true
+        terminalStatus = "接続要求中…"
+        terminalWrite(Data([1]))
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.pollTerminal()
+        }
+        terminalTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stopTerminal() {
+        let hadSession = terminalWanted || terminalActive || terminalStarting
+        terminalWanted = false
+        terminalActive = false
+        terminalStarting = false
+        terminalTimer?.invalidate()
+        terminalTimer = nil
+        terminalInputQueue.removeAll()
+        if hadSession {
+            terminalStatus = "停止要求中"
+            if terminalWriteAt != nil { terminalClosePending = true }
+            else { terminalWrite(Data([0])) }
+        }
+    }
+
+    func clearTerminalOutput() {
+        terminalBytes.removeAll()
+        terminalOutput = ""
+    }
+
+    func sendTerminal(_ input: String) {
+        guard terminalWanted, terminalActive, let peripheral = connectedPeripheral else { return }
+        let bytes = Data(input.utf8)
+        guard !bytes.isEmpty, bytes.count <= 1024,
+              terminalInputQueue.reduce(0, { $0 + $1.count }) + bytes.count <= 4096 else {
+            terminalStatus = "入力が長すぎるか、送信キューが満杯です"
+            return
+        }
+        let chunk = max(1, min(180, peripheral.maximumWriteValueLength(for: .withResponse) - 1))
+        for start in stride(from: 0, to: bytes.count, by: chunk) {
+            var packet = Data([2])
+            packet.append(bytes.subdata(in: start..<min(bytes.count, start + chunk)))
+            terminalInputQueue.append(packet)
+        }
+        flushTerminalInput()
+    }
+
+    private func terminalWrite(_ packet: Data) {
+        guard terminalWriteAt == nil, let peripheral = connectedPeripheral,
+              peripheral.state == .connected, let characteristic = terminalCharacteristic else { return }
+        terminalWriteAt = Date()
+        peripheral.writeValue(packet, for: characteristic, type: .withResponse)
+    }
+
+    private func flushTerminalInput() {
+        guard terminalWanted && terminalActive && terminalWriteAt == nil,
+              !terminalInputQueue.isEmpty else { return }
+        terminalWrite(terminalInputQueue.removeFirst())
+    }
+
+    private func readTerminal() {
+        guard terminalReadAt == nil, let peripheral = connectedPeripheral,
+              peripheral.state == .connected, let characteristic = terminalCharacteristic else { return }
+        terminalReadAt = Date()
+        peripheral.readValue(for: characteristic)
+    }
+
+    private func pollTerminal() {
+        guard terminalWanted else { return }
+        if [terminalReadAt, terminalWriteAt].compactMap({ $0 }).contains(where: { Date().timeIntervalSince($0) > 6 }) {
+            stopTerminal()
+            terminalStatus = "応答タイムアウト。時計側の20秒リースで停止します"
+            return
+        }
+        if terminalStarting && terminalWriteAt != nil { return }
+        readTerminal()
+    }
+
+    private func terminalReadResult(_ characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic === terminalCharacteristic else { return }
+        terminalReadAt = nil
+        if let error {
+            stopTerminal()
+            terminalStatus = "読み取り失敗: \(describe(error))"
+            return
+        }
+        guard let value = characteristic.value, let state = value.first else { return }
+        if state == 1 && terminalWanted {
+            terminalActive = true
+            terminalStarting = false
+            terminalStatus = "接続中 · ceres"
+            if value.count > 1 {
+                terminalBytes.append(Data(value.dropFirst()))
+                if terminalBytes.count > 65536 { terminalBytes = Data(terminalBytes.suffix(65536)) }
+                terminalOutput = String(decoding: terminalBytes, as: UTF8.self)
+                    .replacingOccurrences(of: "\u{001B}\\[[0-?]*[ -/]*[@-~]", with: "", options: .regularExpression)
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+            }
+            return
+        }
+        // A read issued while the open write is pending may still report idle.
+        if terminalStarting && terminalWriteAt != nil && state == 0 { return }
+        terminalActive = false
+        terminalStarting = false
+        terminalWanted = false
+        terminalTimer?.invalidate()
+        terminalTimer = nil
+        terminalInputQueue.removeAll()
+        switch state {
+        case 0: terminalStatus = "停止中"
+        case 1: terminalStatus = "停止待ち（再接続してください）"
+        case 2: terminalStatus = "時計側でターミナルを許可してください"
+        default: terminalStatus = "時計側でシェルを起動できませんでした"
+        }
+    }
+
+    private func terminalWriteResult(_ characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic === terminalCharacteristic else { return }
+        terminalWriteAt = nil
+        if terminalClosePending {
+            terminalClosePending = false
+            terminalWrite(Data([0]))
+            return
+        }
+        if let error {
+            stopTerminal()
+            terminalStatus = "書き込み失敗: \(describe(error))"
+            return
+        }
+        readTerminal()
+        flushTerminalInput()
+    }
+
+    private func resetTerminal() {
+        terminalWanted = false
+        terminalActive = false
+        terminalStarting = false
+        terminalTimer?.invalidate()
+        terminalTimer = nil
+        terminalCharacteristic = nil
+        terminalReadAt = nil
+        terminalWriteAt = nil
+        terminalClosePending = false
+        terminalInputQueue.removeAll()
+        terminalAvailable = false
+        terminalStatus = "時計側ターミナル未検出"
+    }
+
     private var central: CBCentralManager!
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
     private var connectedPeripheral: CBPeripheral?
@@ -116,6 +285,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     }
 
     private func resetAutoControl() {
+        resetTerminal()
         leaseTimer?.invalidate()
         leaseTimer = nil
         pendingControl = nil
@@ -425,7 +595,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v1.0.0 RC1 起動")
+        log("AsteroidLink v1.0.0 RC2 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -650,6 +820,11 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                 }
             }
             if service.uuid == netBridgeServiceUUID {
+                if characteristic.uuid == terminalUUID && characteristic.properties.contains(.read) && characteristic.properties.contains(.write) {
+                    terminalCharacteristic = characteristic
+                    terminalAvailable = true
+                    readTerminal()
+                }
                 if characteristic.uuid == watchControlUUID && characteristic.properties.contains(.write) && characteristic.properties.contains(.read) {
                     watchControlCharacteristic = characteristic
                     autoTunnelAvailable = true
@@ -699,6 +874,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        if characteristic.uuid == terminalUUID { terminalReadResult(characteristic, error: error); return }
         if characteristic.uuid == watchControlUUID {
             guard characteristic === watchControlCharacteristic else { return }
             if let error {
@@ -790,6 +966,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        if characteristic.uuid == terminalUUID { terminalWriteResult(characteristic, error: error); return }
         if characteristic.uuid == watchControlUUID {
             guard characteristic === watchControlCharacteristic else { return }
             controlInFlight = false
