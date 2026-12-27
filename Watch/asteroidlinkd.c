@@ -1,4 +1,4 @@
-/* Native NetBridge SOCKS5 (one client, explicit hostname allowlist).
+/* Native NetBridge SOCKS5 + HTTP/HTTPS proxy (one client, explicit hostname allowlist).
  * Loopback only, no routing changes or persistent installation. */
 #define _POSIX_C_SOURCE 200809L
 #include <dbus/dbus.h>
@@ -37,8 +37,10 @@ static size_t used;
 static uint8_t tx[8192];
 static size_t txlen;
 static struct timespec next_tx;
-static int listener=-1, client=-1;
-enum phase { GREETING, REQUEST, WAIT_OPEN, RELAY, DRAIN };
+static int listener=-1, http_listener=-1, client=-1;
+enum phase { GREETING, REQUEST, HTTP_HEADERS, WAIT_OPEN, RELAY, DRAIN };
+enum protocol { SOCKS, HTTP_PENDING, HTTP_CONNECT, HTTP_FETCH };
+static enum protocol protocol;
 static enum phase phase;
 static uint8_t input[4096], output[32768];
 static size_t inlen, outlen;
@@ -123,7 +125,7 @@ static void end_client(bool inform) {
         if(!frame(4,NULL,0)) { puts("Cannot queue CLOSE"); txlen=0; }
     } else txlen=0;
     close(client); client=-1;
-    printf("SOCKS session ended: up=%lu down=%lu bytes\n",up,down);
+    printf("Proxy session ended: up=%lu down=%lu bytes\n",up,down);
     inlen=outlen=0; phase=GREETING;
 }
 static bool queue_bytes(const uint8_t *p,size_t n) {
@@ -135,21 +137,35 @@ static void reply_socks(uint8_t result) {
     uint8_t r[10]={5,result,0,1,0,0,0,0,0,0};
     if(queue_bytes(r,sizeof(r)) && result) { phase=DRAIN; deadline=time(NULL)+5; }
 }
+static void reply_http(unsigned code) {
+    const char *r;
+    if(code==200) r="HTTP/1.1 200 Connection Established\r\n\r\n";
+    else if(code==403) r="HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    else if(code==400) r="HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    else r="HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    if(queue_bytes((const uint8_t*)r,strlen(r))&&code!=200) { phase=DRAIN; deadline=time(NULL)+5; }
+}
+static void reply_open(uint8_t result) {
+    if(protocol==SOCKS) reply_socks(result);
+    else if(result) reply_http(502);
+    else if(protocol==HTTP_CONNECT) reply_http(200);
+    /* HTTP_FETCH returns the origin's own HTTP response, not a synthetic 200. */
+}
 static void inbound(uint8_t kind,unsigned stream,const uint8_t *p,size_t n) {
     printf("BLE RX frame kind=%u stream=%u payload=%zu\n",(unsigned)kind,stream,n);
     if(client<0 || stream!=sid) { puts("Ignoring stale stream frame"); return; }
     if(kind==2 && phase==WAIT_OPEN) {
-        puts("OPEN_OK: iPhone TCP connected"); phase=RELAY; deadline=time(NULL)+90; reply_socks(0);
+        puts("OPEN_OK: iPhone TCP connected"); phase=RELAY; deadline=time(NULL)+90; reply_open(0);
     } else if(kind==3 && phase==RELAY) {
         if(queue_bytes(p,n)) { down+=(unsigned long)n; deadline=time(NULL)+90; }
     } else if(kind==4 && phase==WAIT_OPEN) {
         puts("Remote TCP CLOSE before OPEN_OK");
-        reply_socks(5);
+        reply_open(5);
     } else if(kind==4 && phase==RELAY) {
         puts("Remote TCP CLOSE: draining local output");
         phase=DRAIN; deadline=time(NULL)+5;
     } else if(kind==5 && phase==WAIT_OPEN) {
-        puts("OPEN_FAIL from iPhone"); reply_socks(5);
+        puts("OPEN_FAIL from iPhone"); reply_open(5);
     }
 }
 static void consume(size_t n) { memmove(input,input+n,inlen-n); inlen-=n; }
@@ -162,7 +178,54 @@ static bool valid_host(const char *h) {
     }
     return true;
 }
+static void open_destination(const char *host,unsigned port) {
+    size_t hn=strlen(host);
+    uint8_t payload[252]; payload[0]=(uint8_t)(port>>8); payload[1]=(uint8_t)port;
+    memcpy(payload+2,host,hn);
+    if(++sid==0) ++sid;
+    printf("Opening %s:%u through iPhone (stream %u)\n",host,port,(unsigned)sid);
+    phase=WAIT_OPEN; deadline=time(NULL)+30;
+    if(!frame(1,payload,hn+2)) { puts("OPEN queue unavailable"); reply_open(1); }
+}
+/* Accept only the configured hostname, with an optional explicit port. */
+static bool authority_allowed(const char *a,unsigned port,bool require_port) {
+    char expected[260]; int n=snprintf(expected,sizeof(expected),"%s:%u",allowed,port);
+    if(n<0||(size_t)n>=sizeof(expected)) return false;
+    return !strcasecmp(a,expected)||(!require_port&&!strcasecmp(a,allowed));
+}
+static void parse_http(void) {
+    size_t end=0;
+    for(size_t i=3;i<inlen;i++) if(!memcmp(input+i-3,"\r\n\r\n",4)) { end=i+1; break; }
+    if(!end) { if(inlen==sizeof(input)) reply_http(400); return; }
+    for(size_t i=0;i<end;i++) if(input[i]==0 || (input[i]<32&&input[i]!='\r'&&input[i]!='\n'&&input[i]!='\t') || input[i]>=127) { reply_http(400); return; }
+    char line[4097]; memcpy(line,input,end); line[end]=0;
+    char *eol=strstr(line,"\r\n"); if(!eol) { reply_http(400); return; } *eol=0;
+    char method[8], target[2048], version[16], extra;
+    if(sscanf(line,"%7s %2047s %15s %c",method,target,version,&extra)!=3 ||
+       (strcmp(version,"HTTP/1.1")&&strcmp(version,"HTTP/1.0"))) { reply_http(400); return; }
+    if(!strcmp(method,"CONNECT")) {
+        if(!authority_allowed(target,443,true)||!subscribed) { reply_http(403); return; }
+        protocol=HTTP_CONNECT; consume(end); open_destination(allowed,443); return;
+    }
+    if(strcmp(method,"GET")&&strcmp(method,"HEAD")) { reply_http(403); return; }
+    if(strncasecmp(target,"http://",7)||!subscribed) { reply_http(403); return; }
+    char *host=target+7; char *path=strpbrk(host,"/?#");
+    if(path&&*path!='/'&&*path!='?') { reply_http(400); return; }
+    size_t hn=path?(size_t)(path-host):strlen(host);
+    if(!hn||hn>=260) { reply_http(400); return; }
+    char auth[260]; memcpy(auth,host,hn); auth[hn]=0;
+    if(!authority_allowed(auth,80,false)) { reply_http(403); return; }
+    if(path&&strchr(path,'#')) { reply_http(400); return; }
+    if(inlen!=end) { reply_http(400); return; } /* no pipelining or request body */
+    /* Intentionally do not forward original headers, credentials, cookies or bodies. */
+    const char *uri=path?path:"/";
+    int n=snprintf((char*)input,sizeof(input),"%s %s%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                   method,*uri=='?'?"/":"",uri,allowed);
+    if(n<0||(size_t)n>=sizeof(input)) { reply_http(400); return; }
+    inlen=(size_t)n; protocol=HTTP_FETCH; open_destination(allowed,80);
+}
 static void parse_client(void) {
+    if(phase==HTTP_HEADERS) { parse_http(); return; }
     if(phase==GREETING && inlen>=2) {
         size_t n=2u+input[1];
         if(inlen<n) return;
@@ -186,11 +249,7 @@ static void parse_client(void) {
         if(strlen(host)!=hn||!valid_host(host)||strcasecmp(host,allowed)||(port!=80&&port!=443)||!subscribed) {
             puts("SOCKS request denied (hostname/port allowlist or BLE not ready)"); reply_socks(2); return;
         }
-        uint8_t payload[252]; payload[0]=(uint8_t)(port>>8); payload[1]=(uint8_t)port;
-        memcpy(payload+2,host,hn); consume(n);
-        if(++sid==0) ++sid;
-        printf("Opening %s:%u through iPhone (stream %u)\n",host,port,(unsigned)sid);
-        phase=WAIT_OPEN; deadline=time(NULL)+30; if(!frame(1,payload,hn+2)) { puts("OPEN queue unavailable"); reply_socks(1); }
+        consume(n); open_destination(host,port);
     }
     if(phase==RELAY && inlen && txlen<4096) {
         size_t n=inlen>384?384:inlen;
@@ -198,21 +257,23 @@ static void parse_client(void) {
         consume(n); up+=(unsigned long)n; deadline=time(NULL)+90;
     }
 }
-static int make_listener(void) {
+static int make_listener(unsigned port) {
     int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
     if(fd<0) return -1;
     int on=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&on,sizeof(on));
-    struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons(1080); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons((uint16_t)port); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     if(bind(fd,(struct sockaddr*)&a,sizeof(a))||listen(fd,1)) { close(fd); return -1; }
     return fd;
 }
 static void pump_client(void) {
     if(client<0 && registered && subscribed && !txlen) {
         int fd=accept(listener,NULL,NULL);
+        bool http=false;
+        if(fd<0) { fd=accept(http_listener,NULL,NULL); http=fd>=0; }
         if(fd>=0) {
             if(fcntl(fd,F_SETFL,O_NONBLOCK)<0||fcntl(fd,F_SETFD,FD_CLOEXEC)<0) { close(fd); return; }
-            client=fd; phase=GREETING; inlen=outlen=0; up=down=0; deadline=time(NULL)+15;
-            puts("Local SOCKS5 client connected");
+            client=fd; phase=http?HTTP_HEADERS:GREETING; protocol=http?HTTP_PENDING:SOCKS; inlen=outlen=0; up=down=0; deadline=time(NULL)+15;
+            puts(http?"Local HTTP proxy client connected":"Local SOCKS5 client connected");
         }
     }
     if(client<0) return;
@@ -223,7 +284,7 @@ static void pump_client(void) {
         else if(n==0 || (errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)) { puts("Local socket write failed"); end_client(true); return; }
     }
     if(phase==DRAIN) { if(!outlen) end_client(false); return; }
-    if(phase!=WAIT_OPEN && inlen<sizeof(input) && txlen<4096) {
+    if(phase!=WAIT_OPEN && !(phase==RELAY&&protocol==HTTP_FETCH) && inlen<sizeof(input) && txlen<4096) {
         ssize_t n=recv(client,input+inlen,sizeof(input)-inlen,0);
         if(n>0) inlen+=(size_t)n;
         else if(n==0) { if(!inlen) { puts("Local client EOF"); end_client(true); return; } }
@@ -303,8 +364,9 @@ int main(int argc,char **argv) {
     DBusMessageIter i,a; dbus_message_iter_init_append(m,&i); str(&i,DBUS_TYPE_OBJECT_PATH,ROOT); open_c(&i,DBUS_TYPE_ARRAY,"{sv}",&a); close_c(&i,&a);
     DBusPendingCall *pending=NULL; must(dbus_connection_send_with_reply(bus,m,&pending,15000)); dbus_message_unref(m);
     if(!pending) return 1;
-    listener=make_listener(); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
-    printf("Native NetBridge SOCKS5 r3 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
+    listener=make_listener(1080); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
+    http_listener=make_listener(8080); if(http_listener<0) { perror("HTTP bind 127.0.0.1:8080"); close(listener); return 1; }
+    printf("Native NetBridge r4 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);
@@ -320,6 +382,7 @@ int main(int argc,char **argv) {
     }
     end_client(true);
     if(listener>=0) close(listener);
+    if(http_listener>=0) close(http_listener);
     dbus_pending_call_unref(pending);
     dbus_connection_unregister_object_path(bus,ROOT);
     dbus_connection_flush(bus); dbus_connection_unref(bus);

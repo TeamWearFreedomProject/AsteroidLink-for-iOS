@@ -4,6 +4,7 @@ on:
     paths:
       - 'Watch/asteroidlink-probe.c'
       - 'Watch/asteroidlinkd.c'
+      - 'Watch/asteroidlink-tuncheck.c'
       - '.github/workflows/build-watch-probe.yml'
   workflow_dispatch:
 permissions:
@@ -23,15 +24,17 @@ jobs:
             export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
             arm-linux-gnueabihf-gcc -std=c11 -O2 -Wall -Wextra -Werror -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard               $(pkg-config --cflags dbus-1) Watch/asteroidlink-probe.c -o dist-watch/asteroidlink-probe               -Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf $(pkg-config --libs dbus-1)
             arm-linux-gnueabihf-gcc -std=c11 -O2 -Wall -Wextra -Werror -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard $(pkg-config --cflags dbus-1) Watch/asteroidlinkd.c -o dist-watch/asteroidlinkd -Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf $(pkg-config --libs dbus-1)
-            arm-linux-gnueabihf-strip dist-watch/asteroidlink-probe dist-watch/asteroidlinkd
+            arm-linux-gnueabihf-gcc -std=c11 -O2 -Wall -Wextra -Werror -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard Watch/asteroidlink-tuncheck.c -o dist-watch/asteroidlink-tuncheck
+            arm-linux-gnueabihf-strip dist-watch/asteroidlink-probe dist-watch/asteroidlinkd dist-watch/asteroidlink-tuncheck
+            file dist-watch/asteroidlink-tuncheck
             file dist-watch/asteroidlinkd
             arm-linux-gnueabihf-readelf -h -l -d -V dist-watch/asteroidlinkd
             file dist-watch/asteroidlink-probe
             arm-linux-gnueabihf-readelf -h -l -d -V dist-watch/asteroidlink-probe
-            cd dist-watch && sha256sum asteroidlink-probe asteroidlinkd > SHA256SUMS
+            cd dist-watch && sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck > SHA256SUMS
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: AsteroidLink-W100-native-socks5
+          name: AsteroidLink-W100-native-v0.5
           path: dist-watch/
           if-no-files-found: error

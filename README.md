@@ -2,11 +2,18 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.5 — native Linux application proxy (experimental watch-side milestone)
+
+- W100 r4 adds a loopback HTTP proxy on port 8080 (HTTP GET/HEAD and HTTPS CONNECT), alongside SOCKS5 on port 1080. Uses the existing iOS v0.4.1 app unchanged.
+- The W100 r3 + iOS v0.4.1 successfully relayed an HTTPS request using the PC curl client over USB ADB; 182-byte wide GATT writes observed. On-watch wget remains to be tested.
+- Temporary TUN creation check verifies ioctl access without changing addresses or routes. Full routing, multiple simultaneous streams, DNS and remote shell are not implemented.
+- Test on your own trusted network with small public pages only. See [docs/NATIVE-LINUX.md](docs/NATIVE-LINUX.md).
+
 ## Version 0.4.1 — adaptive BLE writes (experimental)
 
-- Optional W100 r3 wide-write GATT characteristic; use the negotiated CoreBluetooth write limit up to 244 bytes, with 20-byte legacy fallback. This aims to reduce TLS handshake latency and is not yet device-tested.
+- Optional W100 r3 wide-write GATT characteristic; use the negotiated CoreBluetooth write limit up to 244 bytes, with 20-byte legacy fallback. The 182-byte negotiated write size was verified on dory.
 - Log iPhone TCP close reason and per-stream byte counts; no TLS validation bypass.
-- Native probe and SOCKS5 HTTP have been tested on the W100, but complete HTTPS transfer has not yet succeeded.
+- Native probe, SOCKS5 HTTP and HTTPS have been verified on dory via a PC curl client.
 
 ## Version 0.3 — NetBridge foundation (experimental)
 
@@ -17,7 +24,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 - Watch-side reference BlueZ GATT + local SOCKS5 daemon in `Watch/asteroidlinkd.py` and read-only prerequisite checker.
 - See [docs/NETBRIDGE.md](docs/NETBRIDGE.md) for requirements, testing and security limitations.
 
-**Important:** This is NOT full Linux-wide internet yet. The W100 daemon has not been installed or tested on real dory, and the watch may lack Python D-Bus dependencies. It is designed for an initial foreground TCP proxy test. System-wide TUN/tun2socks, DNS, UDP and reliable background relay are deferred until prerequisites are verified.
+**Important:** This is NOT full Linux-wide internet yet. The original Python reference daemon requires unavailable Python dependencies on this dory image; use the native C daemon described above. It is designed for an initial foreground TCP proxy test. System-wide TUN/tun2socks, DNS, UDP and reliable background relay are deferred until prerequisites are verified.
 
 ## Version 0.2.1 — stability & diagnostics (experimental)
 
@@ -30,7 +37,7 @@ A community **prototype** of an iPhone companion app for [AsteroidOS](https://as
 
 **Verified on W100 with v0.2:** battery read, time sync and automatic reconnection succeeded. **v0.2.1 still needs real-device testing.**
 
-The **current development milestone** is experimental NetBridge v0.3. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
+The **current development milestone** is experimental NetBridge v0.5. The separate W100/Ember UI issues are intentionally deferred until after NetBridge.
 
 ## Version 0.2 (experimental)
 
@@ -52,7 +59,7 @@ NetBridge/internet forwarding and remote shell are **not implemented** in v0.2.
 - Read and subscribe to the standard Battery Service (`180F` / `2A19`).
 - Send local time to AsteroidOS's Time Service (`00005071-…` / `00005001-…`).
 
-This is **not** an official AsteroidOS app. v0.1 has been tested on a real iPhone with dory. Notifications, weather, music control, screenshot fetching, pairing assistance and reliable background sync are not implemented yet.
+This is **not** an official AsteroidOS app. v0.1 has been tested on a real iPhone with dory. ANCS notification delivery was verified on dory with v0.3; weather, music control, screenshot fetching, pairing assistance and reliable background sync are not implemented yet.
 
 ## Build without a Mac
 
