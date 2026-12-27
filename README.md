@@ -2,6 +2,12 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.8 — Auto NetBridge (isolated experimental mode)
+
+- Native r5 systemd service starts at boot, with TUN off until the enrolled paired iPhone sends an explicit encrypted GATT control command. App v0.8 renews a 35-second lease every 10 seconds; OFF, notification unsubscribe or expiry shuts down the isolated TUN. Optional app auto-start on reconnection (off by default).
+- One-time watch installer and uninstaller; previously verified HEV arm32hf binary is reused and checksum-checked. Control uses the designated BlueZ device path; no shell, arbitrary command or general route settings exposed.
+- Still example.com TCP 80/443, one stream, Wi-Fi-only, synthetic DNS via explicit resolver, no global DNS/default route change. Intended only for one paired test phone, no sensitive traffic. iOS background/force-quit recovery is not guaranteed. Host control/cleanup mock tests passed; full device and app builds pending validation. See [docs/AUTO-NETBRIDGE.md](docs/AUTO-NETBRIDGE.md).
+
 ## Version 0.7 — temporary watch-side supervisor
 
 - One foreground command starts both r4 and HEV and adds only scoped test routes. Stops both children on shutdown or failure; real-watch testing pending. No new binaries, IPA or permanent services. See [docs/NATIVE-SUPERVISOR.md](docs/NATIVE-SUPERVISOR.md).

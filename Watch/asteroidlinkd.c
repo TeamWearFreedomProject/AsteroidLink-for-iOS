@@ -1,5 +1,5 @@
 /* Native NetBridge SOCKS5 + HTTP/HTTPS proxy (one client, explicit hostname allowlist).
- * Loopback only, no routing changes or persistent installation. */
+ * Loopback only. Optional managed mode delegates isolated test routes to a fixed script. */
 #define _POSIX_C_SOURCE 200809L
 #include <dbus/dbus.h>
 #include <stdio.h>
@@ -16,12 +16,16 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <strings.h>
+#include <ctype.h>
+#include <sys/wait.h>
 
 #define ROOT "/org/asteroidlink"
 #define SVC ROOT "/service0"
 #define NTF SVC "/char0"
 #define WRT SVC "/char1"
 #define WIDE SVC "/char2"
+#define CTRL SVC "/char3"
+#define TUN_READY "/run/asteroidlink/tun-ready"
 #define GI "org.bluez.GattCharacteristic1"
 #define SI "org.bluez.GattService1"
 #define PI "org.freedesktop.DBus.Properties"
@@ -30,7 +34,104 @@
 static DBusConnection *bus;
 static char owner[128];
 static volatile sig_atomic_t quit;
-static bool subscribed, registered;
+static bool subscribed, registered, managed;
+static char peer_path[96];
+static pid_t tun_pid=-1;
+static bool tun_stopping, tun_failed;
+static time_t lease_until, stop_deadline;
+static void end_client(bool inform);
+static time_t monotonic_sec(void) {
+    struct timespec t;
+    return clock_gettime(CLOCK_MONOTONIC,&t)==0?t.tv_sec:0;
+}
+static void stop_tun(void) {
+    lease_until=0;
+    end_client(true);
+    if(tun_pid>0&&!tun_stopping) {
+        tun_stopping=true;
+        stop_deadline=monotonic_sec()+8;
+        (void)kill(tun_pid,SIGTERM);
+    }
+}
+static void service_tun(void) {
+    if(!managed) return;
+    if(tun_pid>0) {
+        int status=0;
+        pid_t p=waitpid(tun_pid,&status,WNOHANG);
+        if(p==tun_pid || (p<0&&errno==ECHILD)) {
+            tun_failed=!tun_stopping;
+            tun_pid=-1; tun_stopping=false; stop_deadline=0;
+            if(tun_failed) quit=1; /* systemd cleans any remaining descendants */
+            (void)unlink(TUN_READY);
+            end_client(true);
+            puts("Auto NetBridge: TUN child exited");
+        }
+    }
+    time_t now=monotonic_sec();
+    if(tun_pid>0 && tun_stopping && (now<=0 || now>=stop_deadline)) {
+        (void)kill(tun_pid,SIGKILL); quit=1; /* restart unit, clear cgroup */
+    }
+    if(lease_until && (now<=0 || now>=lease_until)) {
+        puts("Auto NetBridge: lease expired"); stop_tun();
+    }
+}
+static bool start_tun(void) {
+    if(tun_stopping) return false;
+    time_t now=monotonic_sec();
+    if(now<=0) { stop_tun(); return false; }
+    lease_until=now+35;
+    if(tun_pid>0) return true;
+    (void)unlink(TUN_READY);
+    tun_failed=false;
+    sigset_t block,previous;
+    sigemptyset(&block); sigaddset(&block,SIGTERM); sigaddset(&block,SIGINT);
+    if(sigprocmask(SIG_BLOCK,&block,&previous)<0) { tun_failed=true; lease_until=0; return false; }
+    pid_t p=fork();
+    if(p==0) {
+        struct sigaction sa={0}; sa.sa_handler=SIG_DFL; sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGTERM,&sa,NULL); (void)sigaction(SIGINT,&sa,NULL);
+        (void)sigprocmask(SIG_SETMASK,&previous,NULL);
+        execl("/bin/sh","sh","/opt/asteroidlink-auto/tun-session.sh",(char*)NULL);
+        _exit(127);
+    }
+    (void)sigprocmask(SIG_SETMASK,&previous,NULL);
+    if(p<0) { tun_failed=true; lease_until=0; return false; }
+    tun_pid=p; puts("Auto NetBridge: TUN starting"); return true;
+}
+static uint8_t tun_state(void) {
+    if(tun_stopping) return 4;
+    if(tun_pid>0) return access(TUN_READY,F_OK)==0?2:1;
+    return tun_failed?3:0;
+}
+static bool peer_option(DBusMessageIter *options) {
+    if(dbus_message_iter_get_arg_type(options)!=DBUS_TYPE_ARRAY) return false;
+    DBusMessageIter ar; dbus_message_iter_recurse(options,&ar);
+    while(dbus_message_iter_get_arg_type(&ar)==DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter entry,var; dbus_message_iter_recurse(&ar,&entry);
+        if(dbus_message_iter_get_arg_type(&entry)!=DBUS_TYPE_STRING) return false;
+        const char *key=NULL; dbus_message_iter_get_basic(&entry,&key);
+        if(!dbus_message_iter_next(&entry)||dbus_message_iter_get_arg_type(&entry)!=DBUS_TYPE_VARIANT) return false;
+        if(key&&!strcmp(key,"device")) {
+            const char *path=NULL; dbus_message_iter_recurse(&entry,&var);
+            if(dbus_message_iter_get_arg_type(&var)!=DBUS_TYPE_OBJECT_PATH) return false;
+            dbus_message_iter_get_basic(&var,&path);
+            return path&&!strcmp(path,peer_path);
+        }
+        dbus_message_iter_next(&ar);
+    }
+    return false;
+}
+static bool set_peer(const char *mac) {
+    if(strlen(mac)!=17) return false;
+    char normalized[18];
+    for(size_t i=0;i<17;i++) {
+        if(i%3==2) { if(mac[i]!=':') return false; normalized[i]='_'; }
+        else { if(!isxdigit((unsigned char)mac[i])) return false; normalized[i]=(char)toupper((unsigned char)mac[i]); }
+    }
+    normalized[17]=0;
+    (void)snprintf(peer_path,sizeof(peer_path),"/org/bluez/hci0/dev_%s",normalized);
+    return true;
+}
 static uint16_t sid=0;
 static uint8_t rx[1024];
 static size_t used;
@@ -68,9 +169,19 @@ static void prop_flags(DBusMessageIter *a,bool notify) {
     str(&ar,DBUS_TYPE_STRING,notify?"encrypt-notify":"encrypt-write");
     close_c(&v,&ar); end_prop(a,&e,&v);
 }
+static void control_flags(DBusMessageIter *a) {
+    DBusMessageIter e,v,ar; begin_prop(a,"Flags","as",&e,&v);
+    open_c(&v,DBUS_TYPE_ARRAY,"s",&ar);
+    str(&ar,DBUS_TYPE_STRING,"read"); str(&ar,DBUS_TYPE_STRING,"write");
+    str(&ar,DBUS_TYPE_STRING,"encrypt-read"); str(&ar,DBUS_TYPE_STRING,"encrypt-write");
+    close_c(&v,&ar); end_prop(a,&e,&v);
+}
 static void properties(DBusMessageIter *a,const char *path) {
     if (!strcmp(path,SVC)) { prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "1"); prop_b(a,"Primary",TRUE); }
-    else {
+    else if(!strcmp(path,CTRL)) {
+        prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "5");
+        prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC); control_flags(a); prop_b(a,"Notifying",FALSE);
+    } else {
         bool notify=!strcmp(path,NTF);
         prop_s(a,"UUID",DBUS_TYPE_STRING,notify?UUID "2":(!strcmp(path,WIDE)?UUID "4":UUID "3"));
         prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC);
@@ -266,7 +377,7 @@ static int make_listener(unsigned port) {
     return fd;
 }
 static void pump_client(void) {
-    if(client<0 && registered && subscribed && !txlen) {
+    if(client<0 && registered && subscribed && !txlen && (!managed || (lease_until && tun_state()==2))) {
         int fd=accept(listener,NULL,NULL);
         bool http=false;
         if(fd<0) { fd=accept(http_listener,NULL,NULL); http=fd>=0; }
@@ -311,12 +422,12 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
     const char *sender=dbus_message_get_sender(m);
     if(!sender||strcmp(sender,owner)) { send_msg(dbus_message_new_error(m,DBUS_ERROR_ACCESS_DENIED,"Only BlueZ")); return DBUS_HANDLER_RESULT_HANDLED; }
     const char *path=dbus_message_get_path(m);
-    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE);
+    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT), wide=path&&!strcmp(path,WIDE), ctrl=managed&&path&&!strcmp(path,CTRL);
     DBusMessage *r=NULL; DBusMessageIter i,a;
     if(path&&!strcmp(path,ROOT)&&dbus_message_is_method_call(m,OI,"GetManagedObjects")) {
         r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
-        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); close_c(&i,&a);
-    } else if((svc||ntf||wrt||wide)&&dbus_message_is_method_call(m,PI,"GetAll")) {
+        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); object(&a,WIDE,GI); if(managed) object(&a,CTRL,GI); close_c(&i,&a);
+    } else if((svc||ntf||wrt||wide||ctrl)&&dbus_message_is_method_call(m,PI,"GetAll")) {
         const char *iface=NULL;
         if(!dbus_message_get_args(m,NULL,DBUS_TYPE_STRING,&iface,DBUS_TYPE_INVALID)||strcmp(iface,svc?SI:GI))
             r=dbus_message_new_error(m,DBUS_ERROR_INVALID_ARGS,"Unknown interface");
@@ -325,18 +436,37 @@ static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
         subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
     } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
-        subscribed=false; end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
+        subscribed=false; if(managed) stop_tun(); end_client(false); used=0; txlen=0; puts("GATT notifications stopped");
         r=dbus_message_new_method_return(m); signal_value(NULL,0);
+    } else if(ctrl&&dbus_message_is_method_call(m,GI,"ReadValue")) {
+        if(!dbus_message_has_signature(m,"a{sv}")||!dbus_message_iter_init(m,&i)||!peer_option(&i)) goto unauthorized;
+        uint8_t state=tun_state(); const uint8_t *p=&state;
+        r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
+        open_c(&i,DBUS_TYPE_ARRAY,"y",&a); must(dbus_message_iter_append_fixed_array(&a,DBUS_TYPE_BYTE,&p,1)); close_c(&i,&a);
+    } else if(ctrl&&dbus_message_is_method_call(m,GI,"WriteValue")) {
+        const uint8_t *p=NULL; int n=0;
+        if(!dbus_message_has_signature(m,"aya{sv}")||!dbus_message_iter_init(m,&i)) goto invalid;
+        dbus_message_iter_recurse(&i,&a); dbus_message_iter_get_fixed_array(&a,&p,&n);
+        if(!dbus_message_iter_next(&i)||!peer_option(&i)||!subscribed) goto unauthorized;
+        if(n!=1||p[0]>1) goto invalid;
+        if(p[0]) {
+            if(!start_tun()) { send_msg(dbus_message_new_error(m,"org.bluez.Error.Failed","TUN startup pending or failed")); return DBUS_HANDLER_RESULT_HANDLED; }
+        } else { stop_tun(); tun_failed=false; }
+        r=dbus_message_new_method_return(m);
     } else if((wrt||wide)&&dbus_message_is_method_call(m,GI,"WriteValue")) {
         const uint8_t *p=NULL; int n=0;
         if(!dbus_message_has_signature(m,"aya{sv}")||!dbus_message_iter_init(m,&i)) goto invalid;
         dbus_message_iter_recurse(&i,&a); dbus_message_iter_get_fixed_array(&a,&p,&n);
+        if(managed&&(!dbus_message_iter_next(&i)||!peer_option(&i))) goto unauthorized;
         if(n<=0||n>(wide?244:20)||!subscribed||!feed(p,(size_t)n)) { end_client(true); goto invalid; }
         static int largest=0;
-        if(n>largest) { largest=n; printf("Largest BLE write: %d bytes (%s)\\n",n,wide?"wide":"legacy"); }
+        if(n>largest) { largest=n; printf("Largest BLE write: %d bytes (%s)\n",n,wide?"wide":"legacy"); }
         r=dbus_message_new_method_return(m);
     } else r=dbus_message_new_error(m,DBUS_ERROR_UNKNOWN_METHOD,"Unsupported method");
     send_msg(r); return DBUS_HANDLER_RESULT_HANDLED;
+unauthorized:
+    send_msg(dbus_message_new_error(m,"org.bluez.Error.NotAuthorized","Enrolled peer required"));
+    return DBUS_HANDLER_RESULT_HANDLED;
 invalid:
     send_msg(dbus_message_new_error(m,"org.bluez.Error.InvalidValueLength","Invalid bridge fragment"));
     return DBUS_HANDLER_RESULT_HANDLED;
@@ -345,7 +475,11 @@ static DBusObjectPathVTable vtable={.message_function=handle};
 
 int main(int argc,char **argv) {
     if(argc==3 && !strcmp(argv[1],"--allow-host") && valid_host(argv[2])) allowed=argv[2];
-    else if(argc!=1) { fprintf(stderr,"Usage: %s [--allow-host public.example]\n",argv[0]); return 2; }
+    else if(argc==3 && !strcmp(argv[1],"--auto-tun") && set_peer(argv[2])) managed=true;
+    else if(argc!=1) { fprintf(stderr,"Usage: %s [--allow-host public.example | --auto-tun AA:BB:CC:DD:EE:FF]\n",argv[0]); return 2; }
+    if(managed && (geteuid()!=0 || access("/run/asteroidlink",W_OK)!=0)) {
+        fputs("Auto mode requires root and the systemd runtime directory\n",stderr); return 2;
+    }
     setvbuf(stdout,NULL,_IOLBF,0);
     struct sigaction sa={0}; sa.sa_handler=on_signal; sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM,&sa,NULL); sigaction(SIGINT,&sa,NULL);
@@ -366,7 +500,8 @@ int main(int argc,char **argv) {
     if(!pending) return 1;
     listener=make_listener(1080); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
     http_listener=make_listener(8080); if(http_listener<0) { perror("HTTP bind 127.0.0.1:8080"); close(listener); return 1; }
-    printf("Native NetBridge r4 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
+    printf("Native NetBridge r5 PID %ld; SOCKS5 127.0.0.1:1080; HTTP 127.0.0.1:8080; allow=%s:80/443\n",(long)getpid(),allowed);
+    if(managed) printf("Auto NetBridge: enrolled peer %s; waiting for iPhone ON\n",peer_path);
     while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
         if(!registered&&dbus_pending_call_get_completed(pending)) {
             reply=dbus_pending_call_steal_reply(pending);
@@ -377,8 +512,14 @@ int main(int argc,char **argv) {
             }
             dbus_message_unref(reply); registered=true; puts("GATT registered. Reconnect the iPhone to discover the service.");
         }
+        service_tun();
         pump_client();
         flush_tx();
+    }
+    if(managed) {
+        stop_tun();
+        if(tun_pid>0) { while(waitpid(tun_pid,NULL,0)<0 && errno==EINTR) {} }
+        (void)unlink(TUN_READY);
     }
     end_client(true);
     if(listener>=0) close(listener);
@@ -388,3 +529,4 @@ int main(int argc,char **argv) {
     dbus_connection_flush(bus); dbus_connection_unref(bus);
     return registered?0:1;
 }
+

@@ -40,6 +40,9 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     @Published private(set) var notificationSharingAuthorized: Bool?
     @Published private(set) var netBridgeAvailable = false
     @Published private(set) var netBridgeEnabled = false
+    @Published private(set) var autoTunnelAvailable = false
+    @Published private(set) var autoTunnelStatus = "自動制御未検出"
+    @Published private(set) var autoStartNetBridge = false
     @Published private(set) var netBridgeStatus = "W100のNetBridgeサービス待ち"
     @Published private(set) var bridgeUploadedBytes = 0
     @Published private(set) var bridgeDownloadedBytes = 0
@@ -62,6 +65,11 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private let watchNotifyUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290002")
     private let watchWriteUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290003")
     private let watchWideWriteUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290004")
+    private let watchControlUUID = CBUUID(string: "6DAF51E0-BE17-4A9F-A02D-117718290005")
+    private var watchControlCharacteristic: CBCharacteristic?
+    private var leaseTimer: Timer?
+    private var controlInFlight = false
+    private var pendingControl: UInt8?
     private var watchNotifyCharacteristic: CBCharacteristic?
     private var watchWriteCharacteristic: CBCharacteristic?
     private var netBridgeDecoder = BridgeFrameDecoder()
@@ -70,12 +78,59 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     private var writeQueueBytes = 0
     private var writeInFlight = false
 
-    /// NetBridge is opt-in. It is disabled on disconnect and after every restart.
+    /// Auto-start is separately opt-in; the watch uses a 35-second safety lease.
+    func setAutoStartNetBridge(_ enabled: Bool) {
+        autoStartNetBridge = enabled
+        UserDefaults.standard.set(enabled, forKey: Defaults.autoNetBridge)
+        if enabled && autoTunnelAvailable && watchNotifyCharacteristic?.isNotifying == true {
+            setNetBridgeEnabled(true)
+        } else if !enabled {
+            setNetBridgeEnabled(false)
+        }
+    }
+
+    private func sendAutoCommand(_ value: UInt8) {
+        guard let peripheral = connectedPeripheral, peripheral.state == .connected,
+              let characteristic = watchControlCharacteristic else { return }
+        if controlInFlight {
+            pendingControl = value
+            return
+        }
+        controlInFlight = true
+        peripheral.writeValue(Data([value]), for: characteristic, type: .withResponse)
+    }
+
+    private func startLease() {
+        guard autoTunnelAvailable else { return }
+        leaseTimer?.invalidate()
+        autoTunnelStatus = "時計に起動を要求中"
+        sendAutoCommand(1)
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+            guard let self, self.netBridgeEnabled else { return }
+            self.sendAutoCommand(1)
+        }
+        leaseTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func resetAutoControl() {
+        leaseTimer?.invalidate()
+        leaseTimer = nil
+        pendingControl = nil
+        controlInFlight = false
+        watchControlCharacteristic = nil
+        autoTunnelAvailable = false
+        autoTunnelStatus = "自動制御未検出"
+    }
+
     func setNetBridgeEnabled(_ enabled: Bool) {
         if !enabled {
+            autoStartNetBridge = false
+            UserDefaults.standard.set(false, forKey: Defaults.autoNetBridge)
             stopNetBridge("NetBridgeを停止しました")
             return
         }
+        guard !netBridgeEnabled else { return }
         guard isConnected, netBridgeAvailable,
               watchNotifyCharacteristic?.isNotifying == true,
               watchWriteCharacteristic != nil else {
@@ -99,13 +154,22 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             self?.bridgeDownloadedBytes += downloaded
         }
         netBridgeProxy.start()
+        startLease()
         if let peripheral = connectedPeripheral, let characteristic = watchWriteCharacteristic {
             log("NetBridge有効化（Wi-Fiのみ・TCP 80/443）/ BLE書き込み最大 \(bridgeChunkSize(peripheral, characteristic: characteristic)) bytes")
         }
     }
 
-    private func stopNetBridge(_ reason: String) {
-        if netBridgeEnabled { netBridgeProxy.stop() }
+    private func stopNetBridge(_ reason: String, sendControl: Bool = true) {
+        leaseTimer?.invalidate()
+        leaseTimer = nil
+        if netBridgeEnabled {
+            if sendControl && autoTunnelAvailable {
+                autoTunnelStatus = "停止を要求中"
+                sendAutoCommand(0)
+            }
+            netBridgeProxy.stop()
+        }
         netBridgeEnabled = false
         netBridgeStatus = reason
         netBridgeDecoder.reset()
@@ -169,6 +233,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         static let watchName = "asteroidlink.savedWatchName"
         static let reconnect = "asteroidlink.autoReconnect"
         static let time = "asteroidlink.autoTimeSync"
+        static let autoNetBridge = "asteroidlink.autoNetBridge"
         static let notificationSharing = "asteroidlink.requestNotificationSharing"
     }
 
@@ -246,6 +311,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         stableConnectionTask?.cancel()
         stableConnectionTask = nil
         stopScan()
+        stopNetBridge("サービスの再検出待ち")
+        resetAutoControl()
         connectedPeripheral = peripheral
         connectedName = watches.first(where: { $0.id == peripheral.identifier })?.name
             ?? peripheral.name ?? savedWatchName
@@ -253,7 +320,6 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         batteryCharacteristic = nil
         timeCharacteristic = nil
         canSyncTime = false
-        stopNetBridge("サービスの再検出待ち")
         netBridgeAvailable = false
         watchNotifyCharacteristic = nil
         watchWriteCharacteristic = nil
@@ -277,7 +343,8 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         stableConnectionTask = nil
         timeWriteTimeoutTask?.cancel()
         timeWriteTimeoutTask = nil
-        stopNetBridge("Bluetooth切断によりNetBridge停止")
+        stopNetBridge("Bluetooth切断によりNetBridge停止", sendControl: false)
+        resetAutoControl()
         netBridgeAvailable = false
         watchNotifyCharacteristic = nil
         watchWriteCharacteristic = nil
@@ -342,13 +409,14 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         autoReconnectEnabled = (defaults.object(forKey: Defaults.reconnect) as? Bool) ?? true
         autoTimeSyncEnabled = (defaults.object(forKey: Defaults.time) as? Bool) ?? true
         requestNotificationSharing = (defaults.object(forKey: Defaults.notificationSharing) as? Bool) ?? true
+        autoStartNetBridge = defaults.bool(forKey: Defaults.autoNetBridge)
         savedWatchName = defaults.string(forKey: Defaults.watchName)
         central = CBCentralManager(
             delegate: self,
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "org.teamwearfreedom.asteroidlink.central"]
         )
-        log("AsteroidLink v0.4.1 起動")
+        log("AsteroidLink v0.8 起動")
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -518,6 +586,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         notificationSharingAuthorized = nil
         isConnecting = false
         stopNetBridge("接続を終了しました")
+        resetAutoControl()
         netBridgeAvailable = false
         watchNotifyCharacteristic = nil
         watchWriteCharacteristic = nil
@@ -545,7 +614,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
             } else if service.uuid == timeServiceUUID {
                 peripheral.discoverCharacteristics([timeSetUUID], for: service)
             } else if service.uuid == netBridgeServiceUUID {
-                peripheral.discoverCharacteristics([watchNotifyUUID, watchWriteUUID, watchWideWriteUUID], for: service)
+                peripheral.discoverCharacteristics(nil, for: service)
             }
         }
         status = "接続済み。対応機能を確認中…"
@@ -569,6 +638,12 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
                 }
             }
             if service.uuid == netBridgeServiceUUID {
+                if characteristic.uuid == watchControlUUID && characteristic.properties.contains(.write) && characteristic.properties.contains(.read) {
+                    watchControlCharacteristic = characteristic
+                    autoTunnelAvailable = true
+                    autoTunnelStatus = "時計側自動制御を検出"
+                    peripheral.readValue(for: characteristic)
+                }
                 if characteristic.uuid == watchNotifyUUID &&
                    characteristic.properties.contains(.notify) {
                     watchNotifyCharacteristic = characteristic
@@ -612,6 +687,23 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        if characteristic.uuid == watchControlUUID {
+            guard characteristic === watchControlCharacteristic else { return }
+            if let error {
+                autoTunnelStatus = "制御状態取得失敗: \(describe(error))"
+                return
+            }
+            guard let value = characteristic.value?.first else { return }
+            switch value {
+            case 0: autoTunnelStatus = "TUN停止中"
+            case 1: autoTunnelStatus = "TUN起動中"
+            case 2: autoTunnelStatus = "TUN起動済み（試験ルートのみ）"
+            case 3: autoTunnelStatus = "時計側TUN起動失敗"
+            case 4: autoTunnelStatus = "TUN停止処理中"
+            default: autoTunnelStatus = "不明な制御状態"
+            }
+            return
+        }
         if let error {
             status = "読み取り失敗: \(error.localizedDescription)"
             return
@@ -686,6 +778,28 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        if characteristic.uuid == watchControlUUID {
+            guard characteristic === watchControlCharacteristic else { return }
+            controlInFlight = false
+            let next = pendingControl
+            pendingControl = nil
+            if let error {
+                autoTunnelStatus = "時計側制御失敗: \(describe(error))"
+                if netBridgeEnabled { stopNetBridge("自動TUN制御失敗", sendControl: false) }
+                return
+            }
+            if let next { sendAutoCommand(next) }
+            else {
+                peripheral.readValue(for: characteristic)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak peripheral, weak characteristic] in
+                    guard let self, let peripheral, let characteristic,
+                          characteristic === self.watchControlCharacteristic,
+                          peripheral.state == .connected else { return }
+                    peripheral.readValue(for: characteristic)
+                }
+            }
+            return
+        }
         if characteristic.uuid == watchWriteUUID || characteristic.uuid == watchWideWriteUUID {
             writeInFlight = false
             if let error {
@@ -714,6 +828,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         }
         if characteristic.isNotifying {
             netBridgeStatus = "GATT通信準備完了。NetBridgeを開始できます"
+            if autoStartNetBridge && autoTunnelAvailable { setNetBridgeEnabled(true) }
         } else if netBridgeEnabled {
             stopNetBridge("GATT通知が解除されました")
         }

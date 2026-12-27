@@ -116,7 +116,7 @@ struct ContentView: View {
                     netBridgePanel
                     connectionStatsPanel
                     diagnosticsPanel
-                    Text("Prototype 0.4.1 • NetBridge TCP試作。時計側デーモンの導入が必要。")
+                    Text("Prototype 0.8 • NetBridge TCP試作。時計側デーモンの導入が必要。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding()
@@ -203,6 +203,13 @@ struct ContentView: View {
                     .font(.subheadline.bold())
             }
             Text(bluetooth.netBridgeStatus).font(.caption).foregroundStyle(.secondary)
+            if bluetooth.autoTunnelAvailable || bluetooth.autoStartNetBridge {
+                Toggle("接続時に自動開始", isOn: Binding(
+                    get: { bluetooth.autoStartNetBridge },
+                    set: { bluetooth.setAutoStartNetBridge($0) }
+                ))
+                Text(bluetooth.autoTunnelStatus).font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("アップロード").font(.caption).foregroundStyle(.secondary)
@@ -223,7 +230,7 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!bluetooth.netBridgeEnabled && (!bluetooth.isConnected || !bluetooth.netBridgeAvailable))
-            Text("Wi-Fi限定 / TCP 80・443 / アプリ起動中のみ推奨。Linux全体の接続はまだ未実装。")
+            Text("Wi-Fi限定 / example.com:80・443（自動制御試験）/ アプリ起動中のみ推奨。システム全体のDNS・デフォルトルートは未実装。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -285,7 +292,7 @@ struct ContentView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer()
-                Text("v0.4.1").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("v0.8").font(.caption.bold()).foregroundStyle(.secondary)
             }
             Text("Watch your watch. Connect your way.")
                 .font(.subheadline)

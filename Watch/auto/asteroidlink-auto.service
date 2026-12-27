@@ -1,0 +1,22 @@
+[Unit]
+Description=AsteroidLink managed NetBridge (isolated experiment)
+After=bluetooth.service
+Requires=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/asteroidlink-auto/peer.conf
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=asteroidlink
+RuntimeDirectoryMode=0700
+ExecStart=/opt/asteroidlink-auto/asteroidlinkd --auto-tun ${ASTEROIDLINK_PEER}
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
