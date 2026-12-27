@@ -33,7 +33,6 @@ jobs:
             arm-linux-gnueabihf-readelf -h -l -d -V dist-watch/asteroidlinkd
             file dist-watch/asteroidlink-probe
             arm-linux-gnueabihf-readelf -h -l -d -V dist-watch/asteroidlink-probe
-            cd dist-watch && sha256sum asteroidlink-probe asteroidlinkd asteroidlink-tuncheck > SHA256SUMS
           '
       - name: Package managed NetBridge service
         run: |
