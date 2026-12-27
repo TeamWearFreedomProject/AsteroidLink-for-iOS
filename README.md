@@ -2,10 +2,15 @@
 
 A community **prototype** of an iPhone companion app for [AsteroidOS](https://asteroidos.org/), built by TeamWearFreedomProject.
 
+## Version 0.6 — isolated TUN experiment (watch-side)
+
+- Device testing confirmed on-watch HTTP and temporary TUN creation on Linux 3.10.40 ARMv7. HTTPS via BusyBox wget proxy remains unresolved.
+- Experimental third-party HEV SOCKS5 tunnel configuration for mapped DNS and scoped IPv4 routes; no default route or system DNS changes. No iPhone or native daemon rebuild. See [docs/NATIVE-TUN.md](docs/NATIVE-TUN.md). Not yet device-tested.
+
 ## Version 0.5 — native Linux application proxy (experimental watch-side milestone)
 
 - W100 r4 adds a loopback HTTP proxy on port 8080 (HTTP GET/HEAD and HTTPS CONNECT), alongside SOCKS5 on port 1080. Uses the existing iOS v0.4.1 app unchanged.
-- The W100 r3 + iOS v0.4.1 successfully relayed an HTTPS request using the PC curl client over USB ADB; 182-byte wide GATT writes observed. On-watch wget remains to be tested.
+- The W100 r3 + iOS v0.4.1 successfully relayed an HTTPS request using the PC curl client over USB ADB; 182-byte wide GATT writes observed. On-watch HTTP wget succeeded; HTTPS wget proxy behavior remains unresolved.
 - Temporary TUN creation check verifies ioctl access without changing addresses or routes. Full routing, multiple simultaneous streams, DNS and remote shell are not implemented.
 - Test on your own trusted network with small public pages only. See [docs/NATIVE-LINUX.md](docs/NATIVE-LINUX.md).
 
