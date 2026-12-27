@@ -1,0 +1,302 @@
+/* Native NetBridge SOCKS5 (one client, explicit hostname allowlist).
+ * Loopback only, no routing changes or persistent installation. */
+#define _POSIX_C_SOURCE 200809L
+#include <dbus/dbus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <strings.h>
+
+#define ROOT "/org/asteroidlink"
+#define SVC ROOT "/service0"
+#define NTF SVC "/char0"
+#define WRT SVC "/char1"
+#define GI "org.bluez.GattCharacteristic1"
+#define SI "org.bluez.GattService1"
+#define PI "org.freedesktop.DBus.Properties"
+#define OI "org.freedesktop.DBus.ObjectManager"
+#define UUID "6DAF51E0-BE17-4A9F-A02D-11771829000"
+static DBusConnection *bus;
+static char owner[128];
+static volatile sig_atomic_t quit;
+static bool subscribed, registered;
+static uint16_t sid=0;
+static uint8_t rx[1024];
+static size_t used;
+static int listener=-1, client=-1;
+enum phase { GREETING, REQUEST, WAIT_OPEN, RELAY, DRAIN };
+static enum phase phase;
+static uint8_t input[4096], output[32768];
+static size_t inlen, outlen;
+static time_t deadline;
+static const char *allowed="example.com";
+static unsigned long up, down;
+static void on_signal(int s) { (void)s; quit=1; }
+static void must(dbus_bool_t ok) { if (!ok) { fputs("D-Bus allocation failed\n", stderr); exit(1); } }
+static void open_c(DBusMessageIter *i, int type, const char *sig, DBusMessageIter *o) { must(dbus_message_iter_open_container(i,type,sig,o)); }
+static void close_c(DBusMessageIter *i, DBusMessageIter *o) { must(dbus_message_iter_close_container(i,o)); }
+static void str(DBusMessageIter *i, int type, const char *s) { must(dbus_message_iter_append_basic(i,type,&s)); }
+static void begin_prop(DBusMessageIter *a, const char *key, const char *sig, DBusMessageIter *e, DBusMessageIter *v) {
+    open_c(a,DBUS_TYPE_DICT_ENTRY,NULL,e); str(e,DBUS_TYPE_STRING,key); open_c(e,DBUS_TYPE_VARIANT,sig,v);
+}
+static void end_prop(DBusMessageIter *a, DBusMessageIter *e, DBusMessageIter *v) { close_c(e,v); close_c(a,e); }
+static void prop_s(DBusMessageIter *a,const char *key,int type,const char *s) {
+    DBusMessageIter e,v; begin_prop(a,key,type==DBUS_TYPE_OBJECT_PATH?"o":"s",&e,&v); str(&v,type,s); end_prop(a,&e,&v);
+}
+static void prop_b(DBusMessageIter *a,const char *key,dbus_bool_t b) {
+    DBusMessageIter e,v; begin_prop(a,key,"b",&e,&v); must(dbus_message_iter_append_basic(&v,DBUS_TYPE_BOOLEAN,&b)); end_prop(a,&e,&v);
+}
+static void prop_flags(DBusMessageIter *a,bool notify) {
+    DBusMessageIter e,v,ar; begin_prop(a,"Flags","as",&e,&v);
+    open_c(&v,DBUS_TYPE_ARRAY,"s",&ar); str(&ar,DBUS_TYPE_STRING,notify?"notify":"write");
+    str(&ar,DBUS_TYPE_STRING,notify?"encrypt-notify":"encrypt-write");
+    close_c(&v,&ar); end_prop(a,&e,&v);
+}
+static void properties(DBusMessageIter *a,const char *path) {
+    if (!strcmp(path,SVC)) { prop_s(a,"UUID",DBUS_TYPE_STRING,UUID "1"); prop_b(a,"Primary",TRUE); }
+    else {
+        bool notify=!strcmp(path,NTF);
+        prop_s(a,"UUID",DBUS_TYPE_STRING,notify?UUID "2":UUID "3");
+        prop_s(a,"Service",DBUS_TYPE_OBJECT_PATH,SVC);
+        prop_flags(a,notify); prop_b(a,"Notifying",notify&&subscribed);
+    }
+}
+static void object(DBusMessageIter *a,const char *path,const char *iface) {
+    DBusMessageIter e,ifs,entry,p;
+    open_c(a,DBUS_TYPE_DICT_ENTRY,NULL,&e); str(&e,DBUS_TYPE_OBJECT_PATH,path);
+    open_c(&e,DBUS_TYPE_ARRAY,"{sa{sv}}",&ifs);
+    open_c(&ifs,DBUS_TYPE_DICT_ENTRY,NULL,&entry); str(&entry,DBUS_TYPE_STRING,iface);
+    open_c(&entry,DBUS_TYPE_ARRAY,"{sv}",&p); properties(&p,path); close_c(&entry,&p);
+    close_c(&ifs,&entry); close_c(&e,&ifs); close_c(a,&e);
+}
+static void send_msg(DBusMessage *m) { if (!m) exit(1); must(dbus_connection_send(bus,m,NULL)); dbus_message_unref(m); }
+static void signal_value(const uint8_t *data,int n) {
+    DBusMessage *m=dbus_message_new_signal(NTF,PI,"PropertiesChanged"); if(!m) exit(1);
+    DBusMessageIter i,a,e,v,bytes,empty; dbus_message_iter_init_append(m,&i); str(&i,DBUS_TYPE_STRING,GI);
+    open_c(&i,DBUS_TYPE_ARRAY,"{sv}",&a);
+    if(data) {
+        begin_prop(&a,"Value","ay",&e,&v); open_c(&v,DBUS_TYPE_ARRAY,"y",&bytes);
+        must(dbus_message_iter_append_fixed_array(&bytes,DBUS_TYPE_BYTE,&data,n)); close_c(&v,&bytes); end_prop(&a,&e,&v);
+    } else prop_b(&a,"Notifying",subscribed);
+    close_c(&i,&a); open_c(&i,DBUS_TYPE_ARRAY,"s",&empty); close_c(&i,&empty); send_msg(m);
+}
+static void frame(uint8_t kind,const uint8_t *data,size_t n) {
+    if(!subscribed || n>512) return;
+    uint8_t buf[517]; size_t body=n+3;
+    buf[0]=(uint8_t)(body>>8); buf[1]=(uint8_t)body; buf[2]=kind; buf[3]=(uint8_t)(sid>>8); buf[4]=(uint8_t)sid;
+    if(n) memcpy(buf+5,data,n);
+    for(size_t off=0;off<n+5;off+=20) {
+        size_t left=n+5-off; signal_value(buf+off,(int)(left>20?20:left));
+        dbus_connection_flush(bus);
+        struct timespec delay={0,20000000}; nanosleep(&delay,NULL);
+    }
+}
+static void end_client(bool inform) {
+    if(client<0) return;
+    if(inform && (phase==WAIT_OPEN || phase==RELAY)) frame(4,NULL,0);
+    close(client); client=-1;
+    printf("SOCKS session ended: up=%lu down=%lu bytes\n",up,down);
+    inlen=outlen=0; phase=GREETING;
+}
+static bool queue_bytes(const uint8_t *p,size_t n) {
+    if(n>sizeof(output)-outlen) { puts("Output queue full"); end_client(true); return false; }
+    if(n) memcpy(output+outlen,p,n);
+    outlen+=n; return true;
+}
+static void reply_socks(uint8_t result) {
+    uint8_t r[10]={5,result,0,1,0,0,0,0,0,0};
+    if(queue_bytes(r,sizeof(r)) && result) { phase=DRAIN; deadline=time(NULL)+5; }
+}
+static void inbound(uint8_t kind,unsigned stream,const uint8_t *p,size_t n) {
+    if(client<0 || stream!=sid) return;
+    if(kind==2 && phase==WAIT_OPEN) {
+        puts("OPEN_OK: iPhone TCP connected"); phase=RELAY; deadline=time(NULL)+90; reply_socks(0);
+    } else if(kind==3 && phase==RELAY) {
+        if(queue_bytes(p,n)) { down+=(unsigned long)n; deadline=time(NULL)+90; }
+    } else if(kind==4 && phase==WAIT_OPEN) {
+        reply_socks(5);
+    } else if(kind==4 && phase==RELAY) {
+        phase=DRAIN; deadline=time(NULL)+5;
+    } else if(kind==5 && phase==WAIT_OPEN) {
+        puts("OPEN_FAIL from iPhone"); reply_socks(5);
+    }
+}
+static void consume(size_t n) { memmove(input,input+n,inlen-n); inlen-=n; }
+static bool valid_host(const char *h) {
+    size_t n=strlen(h);
+    if(n<3 || n>250 || !strchr(h,'.') || h[0]=='.' || h[n-1]=='.') return false;
+    for(size_t i=0;i<n;i++) {
+        char c=h[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='-')) return false;
+    }
+    return true;
+}
+static void parse_client(void) {
+    if(phase==GREETING && inlen>=2) {
+        size_t n=2u+input[1];
+        if(inlen<n) return;
+        bool noauth=false;
+        for(size_t k=2;k<n;k++) if(input[k]==0) noauth=true;
+        uint8_t r[2]={5,(input[0]==5&&noauth)?0:255};
+        consume(n); if(!queue_bytes(r,2)) return;
+        if(r[1]) { phase=DRAIN; deadline=time(NULL)+5; return; }
+        phase=REQUEST;
+    }
+    if(phase==REQUEST && inlen>=4) {
+        if(input[0]!=5 || input[2]!=0 || input[1]!=1) { reply_socks(7); return; }
+        if(input[3]!=3) { reply_socks(8); return; } /* remote DNS / domain only */
+        if(inlen<5) return;
+        size_t hn=input[4], n=hn+7;
+        if(!hn||hn>250) { reply_socks(8); return; }
+        if(inlen<n) return;
+        char host[251];
+        memcpy(host,input+5,hn); host[hn]=0;
+        unsigned port=((unsigned)input[5+hn]<<8)|input[6+hn];
+        if(strlen(host)!=hn||!valid_host(host)||strcasecmp(host,allowed)||(port!=80&&port!=443)||!subscribed) {
+            puts("SOCKS request denied (hostname/port allowlist or BLE not ready)"); reply_socks(2); return;
+        }
+        uint8_t payload[252]; payload[0]=(uint8_t)(port>>8); payload[1]=(uint8_t)port;
+        memcpy(payload+2,host,hn); consume(n);
+        if(++sid==0) ++sid;
+        printf("Opening %s:%u through iPhone (stream %u)\n",host,port,(unsigned)sid);
+        phase=WAIT_OPEN; deadline=time(NULL)+30; frame(1,payload,hn+2);
+    }
+    if(phase==RELAY && inlen) {
+        size_t n=inlen>384?384:inlen;
+        frame(3,input,n); consume(n); up+=(unsigned long)n; deadline=time(NULL)+90;
+    }
+}
+static int make_listener(void) {
+    int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    if(fd<0) return -1;
+    int on=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&on,sizeof(on));
+    struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons(1080); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    if(bind(fd,(struct sockaddr*)&a,sizeof(a))||listen(fd,1)) { close(fd); return -1; }
+    return fd;
+}
+static void pump_client(void) {
+    if(client<0 && registered && subscribed) {
+        int fd=accept(listener,NULL,NULL);
+        if(fd>=0) {
+            if(fcntl(fd,F_SETFL,O_NONBLOCK)<0||fcntl(fd,F_SETFD,FD_CLOEXEC)<0) { close(fd); return; }
+            client=fd; phase=GREETING; inlen=outlen=0; up=down=0; deadline=time(NULL)+15;
+            puts("Local SOCKS5 client connected");
+        }
+    }
+    if(client<0) return;
+    if(time(NULL)>=deadline) { puts("SOCKS timeout"); end_client(true); return; }
+    if(outlen) {
+        ssize_t n=send(client,output,outlen,MSG_NOSIGNAL);
+        if(n>0) { memmove(output,output+n,outlen-(size_t)n); outlen-=(size_t)n; }
+        else if(n==0 || (errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)) { end_client(true); return; }
+    }
+    if(phase==DRAIN) { if(!outlen) end_client(false); return; }
+    if(phase!=WAIT_OPEN && inlen<sizeof(input)) {
+        ssize_t n=recv(client,input+inlen,sizeof(input)-inlen,0);
+        if(n>0) inlen+=(size_t)n;
+        else if(n==0) { end_client(true); return; }
+        else if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR) { end_client(true); return; }
+    }
+    parse_client();
+}
+static bool feed(const uint8_t *p,size_t n) {
+    if(n>sizeof(rx)-used) { used=0; return false; }
+    memcpy(rx+used,p,n); used+=n;
+    while(used>=2) {
+        size_t body=((size_t)rx[0]<<8)|rx[1];
+        if(body<3||body>515) { used=0; return false; }
+        if(used<body+2) break;
+        uint8_t chunk[517]; memcpy(chunk,rx,body+2);
+        memmove(rx,rx+body+2,used-body-2); used-=body+2;
+        inbound(chunk[2],((unsigned)chunk[3]<<8)|chunk[4],chunk+5,body-3);
+    }
+    return true;
+}
+static DBusHandlerResult handle(DBusConnection *c,DBusMessage *m,void *u) {
+    (void)c; (void)u;
+    if(dbus_message_get_type(m)!=DBUS_MESSAGE_TYPE_METHOD_CALL) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    const char *sender=dbus_message_get_sender(m);
+    if(!sender||strcmp(sender,owner)) { send_msg(dbus_message_new_error(m,DBUS_ERROR_ACCESS_DENIED,"Only BlueZ")); return DBUS_HANDLER_RESULT_HANDLED; }
+    const char *path=dbus_message_get_path(m);
+    bool svc=path&&!strcmp(path,SVC), ntf=path&&!strcmp(path,NTF), wrt=path&&!strcmp(path,WRT);
+    DBusMessage *r=NULL; DBusMessageIter i,a;
+    if(path&&!strcmp(path,ROOT)&&dbus_message_is_method_call(m,OI,"GetManagedObjects")) {
+        r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i);
+        open_c(&i,DBUS_TYPE_ARRAY,"{oa{sa{sv}}}",&a); object(&a,SVC,SI); object(&a,NTF,GI); object(&a,WRT,GI); close_c(&i,&a);
+    } else if((svc||ntf||wrt)&&dbus_message_is_method_call(m,PI,"GetAll")) {
+        const char *iface=NULL;
+        if(!dbus_message_get_args(m,NULL,DBUS_TYPE_STRING,&iface,DBUS_TYPE_INVALID)||strcmp(iface,svc?SI:GI))
+            r=dbus_message_new_error(m,DBUS_ERROR_INVALID_ARGS,"Unknown interface");
+        else { r=dbus_message_new_method_return(m); if(!r) exit(1); dbus_message_iter_init_append(r,&i); open_c(&i,DBUS_TYPE_ARRAY,"{sv}",&a); properties(&a,path); close_c(&i,&a); }
+    } else if(ntf&&dbus_message_is_method_call(m,GI,"StartNotify")) {
+        subscribed=true; puts("iPhone subscribed. Enable NetBridge and connect a local SOCKS5 client.");
+        r=dbus_message_new_method_return(m); signal_value(NULL,0);
+    } else if(ntf&&dbus_message_is_method_call(m,GI,"StopNotify")) {
+        subscribed=false; end_client(false); used=0; puts("GATT notifications stopped");
+        r=dbus_message_new_method_return(m); signal_value(NULL,0);
+    } else if(wrt&&dbus_message_is_method_call(m,GI,"WriteValue")) {
+        const uint8_t *p=NULL; int n=0;
+        if(!dbus_message_has_signature(m,"aya{sv}")||!dbus_message_iter_init(m,&i)) goto invalid;
+        dbus_message_iter_recurse(&i,&a); dbus_message_iter_get_fixed_array(&a,&p,&n);
+        if(n<=0||n>20||!subscribed||!feed(p,(size_t)n)) { end_client(true); goto invalid; }
+        r=dbus_message_new_method_return(m);
+    } else r=dbus_message_new_error(m,DBUS_ERROR_UNKNOWN_METHOD,"Unsupported method");
+    send_msg(r); return DBUS_HANDLER_RESULT_HANDLED;
+invalid:
+    send_msg(dbus_message_new_error(m,"org.bluez.Error.InvalidValueLength","Invalid bridge fragment"));
+    return DBUS_HANDLER_RESULT_HANDLED;
+}
+static DBusObjectPathVTable vtable={.message_function=handle};
+
+int main(int argc,char **argv) {
+    if(argc==3 && !strcmp(argv[1],"--allow-host") && valid_host(argv[2])) allowed=argv[2];
+    else if(argc!=1) { fprintf(stderr,"Usage: %s [--allow-host public.example]\n",argv[0]); return 2; }
+    setvbuf(stdout,NULL,_IOLBF,0);
+    struct sigaction sa={0}; sa.sa_handler=on_signal; sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM,&sa,NULL); sigaction(SIGINT,&sa,NULL);
+    DBusError err; dbus_error_init(&err); bus=dbus_bus_get(DBUS_BUS_SYSTEM,&err);
+    if(!bus) { fprintf(stderr,"System bus: %s\n",err.message); return 1; }
+    dbus_connection_set_exit_on_disconnect(bus,FALSE);
+    DBusMessage *m=dbus_message_new_method_call(DBUS_SERVICE_DBUS,DBUS_PATH_DBUS,DBUS_INTERFACE_DBUS,"GetNameOwner");
+    const char *name="org.bluez"; must(dbus_message_append_args(m,DBUS_TYPE_STRING,&name,DBUS_TYPE_INVALID));
+    DBusMessage *reply=dbus_connection_send_with_reply_and_block(bus,m,5000,&err); dbus_message_unref(m);
+    if(!reply) { fprintf(stderr,"BlueZ: %s\n",err.message); return 1; }
+    const char *unique=NULL;
+    if(!dbus_message_get_args(reply,NULL,DBUS_TYPE_STRING,&unique,DBUS_TYPE_INVALID)||strlen(unique)>=sizeof(owner)) return 1;
+    strcpy(owner,unique); dbus_message_unref(reply);
+    must(dbus_connection_register_fallback(bus,ROOT,&vtable,NULL));
+    m=dbus_message_new_method_call(owner,"/org/bluez/hci0","org.bluez.GattManager1","RegisterApplication");
+    DBusMessageIter i,a; dbus_message_iter_init_append(m,&i); str(&i,DBUS_TYPE_OBJECT_PATH,ROOT); open_c(&i,DBUS_TYPE_ARRAY,"{sv}",&a); close_c(&i,&a);
+    DBusPendingCall *pending=NULL; must(dbus_connection_send_with_reply(bus,m,&pending,15000)); dbus_message_unref(m);
+    if(!pending) return 1;
+    listener=make_listener(); if(listener<0) { perror("SOCKS bind 127.0.0.1:1080"); return 1; }
+    printf("Native NetBridge SOCKS5 PID %ld; 127.0.0.1:1080; allow=%s:80/443\n",(long)getpid(),allowed);
+    while(!quit&&dbus_connection_read_write_dispatch(bus,10)) {
+        if(!registered&&dbus_pending_call_get_completed(pending)) {
+            reply=dbus_pending_call_steal_reply(pending);
+            if(!reply||dbus_message_get_type(reply)!=DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+                fprintf(stderr,"GATT registration failed: %s\n",reply?dbus_message_get_error_name(reply):"no reply");
+                if(reply) dbus_message_unref(reply);
+                break;
+            }
+            dbus_message_unref(reply); registered=true; puts("GATT registered. Reconnect the iPhone to discover the service.");
+        }
+        pump_client();
+    }
+    end_client(true);
+    if(listener>=0) close(listener);
+    dbus_pending_call_unref(pending);
+    dbus_connection_unregister_object_path(bus,ROOT);
+    dbus_connection_flush(bus); dbus_connection_unref(bus);
+    return registered?0:1;
+}
