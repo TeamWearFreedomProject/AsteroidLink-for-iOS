@@ -38,6 +38,8 @@ expected=ac9ab40d3be1e860f3ae7c86e246f5ce1f12034d7d79419bf4e5f294b7166d75
 actual=$(sha256sum /tmp/al-tun | cut -d ' ' -f 1)
 [ "$actual" = "$expected" ] || fail "HEV checksum mismatch"
 umask 077
+# Minimal AsteroidOS images may not have /opt yet.
+mkdir -p /opt
 mkdir "$BASE"
 rollback() {
     trap - EXIT
