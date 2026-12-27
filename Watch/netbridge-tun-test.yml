@@ -1,0 +1,23 @@
+# AsteroidLink v0.6 isolated TUN experiment; HEV Socks5 Tunnel 2.21.0.
+# Only add the two laboratory routes described in docs/NATIVE-TUN.md.
+tunnel:
+  name: alnet0
+  mtu: 1280
+  multi-queue: false
+  ipv4: 198.18.0.1
+socks5:
+  address: 127.0.0.1
+  port: 1080
+  udp: 'udp'
+  pipeline: false
+mapdns:
+  address: 198.18.0.2
+  port: 53
+  network: 198.19.0.0
+  netmask: 255.255.255.0
+  cache-size: 32
+misc:
+  connect-timeout: 30000
+  tcp-read-write-timeout: 90000
+  log-file: stdout
+  log-level: debug

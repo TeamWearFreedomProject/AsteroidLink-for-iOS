@@ -1,0 +1,68 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Xcode build (iPhoneOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate app icon
+        run: swift scripts/generate_app_icon.swift
+
+      - name: Test bounded receive buffer
+        run: |
+          swiftc Sources/NetBridgeReceiveBuffer.swift Tests/NetBridgeReceiveBufferTest.swift -o "$RUNNER_TEMP/netbridge-buffer-test"
+          "$RUNNER_TEMP/netbridge-buffer-test"
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project AsteroidLink.xcodeproj -scheme AsteroidLink \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/AsteroidLink.app"
+          test -d "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry AsteroidLink-unsigned.ipa Payload
+          unzip -t AsteroidLink-unsigned.ipa | tail -n 2
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AsteroidLink-unsigned-ipa
+          path: AsteroidLink-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
